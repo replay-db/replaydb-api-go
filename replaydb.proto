@@ -1,0 +1,1310 @@
+// replaydb.proto — gRPC-API von replaydb (DESIGN.md 7, TASKS.md T5.1).
+//
+// Dieses File ist die ALLEINIGE Quelle der Wahrheit für die API: Server- und
+// Client-SDK-Agenten bauen auf diese Services, Messages und Feldnamen exakt
+// auf; wirekompatible Änderungen nur mit Versionsmigration.
+//
+// Wire-Format: protobuf kodiert standardkonform gemäß der protobuf-Spez
+// (varints, wire types). Die projektweite Little-Endian-Regel (AGENTS.md,
+// DESIGN.md 5.1) gilt ausschließlich für die On-Disk-Formate der Engine —
+// für diese Wire-Definitionen ist sie bewusst NICHT anzuwenden.
+//
+// Grundlegende Adressierung und Ordnung (DESIGN.md 4):
+// - Streams heißen `kategorie-id` (z. B. `user-123`); `$all` adressiert den
+//   globalen Log, `$kategorie` die Kategorie (Präfix-Match).
+// - `global_seq`: dichte Adresse im globalen Log, ab 1, zugewiesen beim
+//   Append, überlebt Retention. EINZIGE Ordnungsquelle — Zeitstempel ordnen
+//   nie.
+// - `stream_version`: dichte Adresse im Stream, ab 1.
+// - `commit_ts`: Unix-Millis der Server-Uhr, rein informativ.
+
+syntax = "proto3";
+
+package replaydb;
+
+// Der API-Service: Append/ReadStream/ReadAll/Get/SetStreamMetadata sind unäre
+// bzw. server-streaming RPCs, Subscribe das bidirektionale
+// Subscription-Protokoll (DESIGN.md 7.3). Fehler kommen als gRPC-Status mit
+// maschinell auswertbaren Rich-Error-Details (ErrorDetail unten), kodiert in
+// tonic::Status.details() — siehe crates/replaydb-proto/src/error_details.rs.
+service ReplayDB {
+  // Atomarer Batch-Append: alles-oder-nichts, auch über mehrere Streams
+  // hinweg (Transaktion, DESIGN.md 3). Dedup-Treffer innerhalb des Fensters
+  // → Ack mit dem ursprünglichen Ergebnis (kein Fehler). Expected-Version-
+  // Verstoß → Aborted + WrongExpectedVersionDetail.
+  rpc Append(AppendRequest) returns (AppendResponse);
+
+  // Vorwärts-Lesen eines Streams ab `from_version`, aufsteigend nach
+  // stream_version, max Events. Unbekannter Stream = leerer Stream (kein
+  // Fehler). M1 nur vorwärts (Rückwärts-Scans sind M2-Engine-Arbeit).
+  rpc ReadStream(ReadStreamRequest) returns (stream ReadResult);
+
+  // Vorwärts-Lesen des globalen Logs ab `from_seq` (0 = vom Anfang, sonst
+  // Events mit global_seq >= from_seq), aufsteigend, max Events. Liegt
+  // `from_seq` vor der frühesten verfügbaren Position (Retention), terminiert
+  // der RPC mit OutOfRange + PositionExpiredDetail.
+  rpc ReadAll(ReadAllRequest) returns (stream ReadResult);
+
+  // Subscription: Catch-up ab der Startposition, dann nahtlos live im selben
+  // Stream. Die ERSTE Client-Nachricht MUSS SubscribeStart sein; danach
+  // folgen SubControl-Nachrichten (Credits, Acks). Details zu Named/
+  // Ephemeral, Flow Control und Ack-Modi siehe unten bei den Messages.
+  rpc Subscribe(stream SubscribeRequest) returns (stream SubMessage);
+
+  // Stream-Info; unbekannter Stream → StreamInfo.exists = false (kein Fehler).
+  rpc GetStreamInfo(GetStreamInfoRequest) returns (StreamInfo);
+
+  // Setzt die Stream-Metadaten (vollständige Ersetzung) und liefert die neue
+  // Stream-Info zurück.
+  rpc SetStreamMetadata(SetStreamMetadataRequest) returns (StreamInfo);
+
+  // ---- Subscription-Management (M2, T6.5) ----
+  // Bewusste Konfiguration vor erstem Connect; Auto-Create mit Defaults beim
+  // Subscribe bleibt möglich (bestehender Name → AlreadyExists).
+  rpc CreateSubscription(CreateSubscriptionRequest) returns (SubscriptionInfo);
+  // Ändert Konfiguration (Filter, Ack-Modus, Group, Delivery) — nur wenn
+  // inaktiv (kein Member verbunden), sonst FailedPrecondition.
+  rpc UpdateSubscription(UpdateSubscriptionRequest) returns (SubscriptionInfo);
+  // Löscht State und optional die Dead-Letter-Queue; nur wenn inaktiv.
+  rpc DeleteSubscription(DeleteSubscriptionRequest) returns (DeleteSubscriptionResponse);
+  // Konfiguration, Checkpoint, DLQ-Größe, verbundene Member.
+  rpc GetSubscriptionInfo(GetSubscriptionInfoRequest) returns (SubscriptionInfo);
+  // Setzt die Position nachträglich (auch auf frühere) — nur wenn inaktiv.
+  rpc ResetSubscription(ResetSubscriptionRequest) returns (SubscriptionInfo);
+  // T6.4: Dead-Letters erneut zustellen (und als erledigt führen).
+  rpc ReplayDeadLetters(ReplayDeadLettersRequest) returns (DeadLetterOpResponse);
+  // T6.4: Dead-Letters als erledigt markieren, ohne erneut zuzustellen.
+  rpc ResolveDeadLetters(ResolveDeadLettersRequest) returns (DeadLetterOpResponse);
+
+  // ---- Projektions-Management (M3, T7.8/T7.9) ----
+  // Projektionen sind bewusste Artefakte: Es gibt KEIN Auto-Create — sie
+  // entstehen nur hier (bestehender Name → AlreadyExists). CreateProjection
+  // legt die Konfiguration an und STARTET die Projektion sofort (Status
+  // RUNNING in der Antwort). Update/Delete/Reset sind nur im inaktiven
+  // Zustand (STOPPED/FAILED) erlaubt, sonst FailedPrecondition (M3.6.6);
+  // unbekannter Name → NotFound.
+  rpc CreateProjection(CreateProjectionRequest) returns (ProjectionInfo);
+  // Ändert Modul/Filter/Limits einer inaktiven Projektion (None = Feld
+  // unverändert); start_seq ist nicht änderbar — die Position ändert
+  // ResetProjection.
+  rpc UpdateProjection(UpdateProjectionRequest) returns (ProjectionInfo);
+  // Entfernt Konfiguration UND Read-Model-Staat (State, Index, Checkpoint
+  // samt WASM-Modul-Datei); nur wenn inaktiv. Idempotent: unbekannter
+  // Name → deleted = false (kein Fehler).
+  rpc DeleteProjection(DeleteProjectionRequest) returns (DeleteProjectionResponse);
+  // Inaktiv (STOPPED/FAILED) → RUNNING, Resume ab checkpoint + 1 (eine
+  // FAILED-Projektion verwirft dabei ihren Fehlertext). Idempotent: auf
+  // einer laufenden Projektion ein No-op. Der Server-Startup startet alle
+  // als RUNNING markierten Projektionen automatisch.
+  rpc StartProjection(StartProjectionRequest) returns (ProjectionInfo);
+  // RUNNING → STOPPED (Checkpoint bleibt stehen). Idempotent: auf einer
+  // inaktiven Projektion ein No-op.
+  rpc StopProjection(StopProjectionRequest) returns (ProjectionInfo);
+  // Setzt den Checkpoint nachträglich (auch auf frühere) — nur wenn
+  // inaktiv: Checkpoint = to_seq + Vakuum (Read-Model-Einträge >
+  // to_seq werden tombstoned); der Wiederaufbau passiert beim nächsten
+  // Start (Resume ab to_seq + 1). to_seq = 0 = voller Rebuild.
+  rpc ResetProjection(ResetProjectionRequest) returns (ProjectionInfo);
+  // Status, Checkpoint, Lag, WASM-Hash, Filter, Limits, Fehlertext,
+  // Zähler (M3.6.6).
+  rpc GetProjectionInfo(GetProjectionInfoRequest) returns (ProjectionInfo);
+
+  // ---- Query-API & append-then-wait (M3, T7.8/T7.10/T7.11) ----
+  // Liest den Read-Model-Staat einer Projektion live aus der LSM (inkl.
+  // Memtable). Clients sehen Eventual Consistency — WaitForProjection
+  // ist die read-your-writes-Brücke, GetProjectionInfo.lag die Diagnose
+  // (M3.6.5).
+  rpc GetModel(GetModelRequest) returns (GetModelResponse);
+  // Aufsteigender State-Scan; Paging über from_key (EXKLUSIV).
+  rpc ScanModels(ScanModelsRequest) returns (stream ModelEntry);
+  // Index-Abfrage: der Server löst die passenden Index-Einträge zum
+  // State-Eintrag auf; fehlende State-Keys werden ÜBERSPRUNGEN
+  // (dokumentiert — die Projektion hält ihren Index selbst konsistent).
+  rpc IndexQuery(IndexQueryRequest) returns (stream ModelEntry);
+  // Blockt, bis die Projektion die Position erreicht hat (append-then-
+  // wait, M3.6.4): RAM-Checkpoint >= seq → sofort OK mit aktuellem
+  // Checkpoint. Timeout → DeadlineExceeded; Projektion bei Aufruf oder
+  // während des Wartens FAILED/STOPPED → FailedPrecondition — beides mit
+  // projection_status-Rich-Detail.
+  rpc WaitForProjection(WaitForProjectionRequest) returns (WaitForProjectionResponse);
+
+  // ---- Snapshots (M3, T7.4/T7.8) ----
+  // Client-supplied, opake Bytes (A8 — die DB kennt keine Aggregat-
+  // Schemas); pro Stream genau ein Snapshot (überschreibt). Durable bei
+  // Ack (synchroner Flush, M3.6.3).
+  rpc SetSnapshot(SetSnapshotRequest) returns (SetSnapshotResponse);
+  // Liefert found/version/payload/first_available_version; kein Snapshot
+  // → found = false (kein Fehler).
+  rpc GetSnapshot(GetSnapshotRequest) returns (SnapshotInfo);
+  // Entfernt den Snapshot; idempotent (keiner da → deleted = false).
+  rpc DeleteSnapshot(DeleteSnapshotRequest) returns (DeleteSnapshotResponse);
+
+  // ---- Admin: Stats & Stream-Listing (M4, T8.7) ----
+  // Server-Statistik in einem RPC: Engine-Zähler aus `Engine::stats()`
+  // (T8.4: Seqs, Index-Lag, Memtable, Tail, Log-Bytes/-Segmente, Runs)
+  // plus Server-Aggregate (aktive Subscriptions/Projektionen, Uptime).
+  // OTel mappt denselben Stand periodisch auf Metriken (M4.5.3); dieser
+  // RPC ist die punktuelle Abfrage (Admin-CLI/REST). Rolle: admin (M4.4).
+  rpc ServerStats(ServerStatsRequest) returns (ServerStatsResponse);
+
+  // Listet Streams über die Head-Map-Iteration der Engine (T8.4) mit
+  // Präfix-Filter und Cursor-Paging; Antwort: sortierte StreamInfo-Seite.
+  // Rolle: admin (M4.4).
+  rpc ListStreams(ListStreamsRequest) returns (ListStreamsResponse);
+
+  // ---- Admin: Backup/Restore (M4, T8.7; B5/B6, M4.5.2) ----
+  // Online-Backup (B5) als Server-Streaming: GENAU EIN BackupMessage mit
+  // BackupHeader (fixierter Grenz-Stand + Dateifest), danach BackupChunk
+  // je Datei, dateiweise sequenziell in ~1-MiB-Blöcken. Appends, Indexer
+  // und Delivery laufen weiter (kurzer Quiesce + Lösch-Pin); nur EINE
+  // Session zur Zeit — die zweite → FailedPrecondition mit
+  // backup_error-Detail. Rolle: admin (M4.4).
+  rpc Backup(BackupRequest) returns (stream BackupMessage);
+
+  // Restore (B6) als Client-Streaming desselben Formats: RestoreMessage
+  // mit RestoreStart (Ziel-Verzeichnis + BackupHeader), danach dieselben
+  // BackupChunks. Der Server schreibt tmp + rename, verifiziert je Datei
+  // SHA-256 und Vollständigkeit gegen den Header, fährt eine Recovery-
+  // Probe auf dem Ziel und antwortet mit dem wiederhergestellten Stand.
+  // Ziel-Regeln: nie das aktive Datenverzeichnis, nie ein nicht-leeres
+  // Verzeichnis (sonst FailedPrecondition + backup_error). Ein laufender
+  // Restore blockiert neue Backup-Sessions. Rolle: admin (M4.4).
+  rpc Restore(stream RestoreMessage) returns (RestoreResponse);
+}
+
+// Neues, noch nicht aufgezeichnetes Event (Client → Server).
+message NewEvent {
+  // Producer-seitige 16-Byte-UUID — Grundlage des Dedup-Fensters (M0.4).
+  bytes event_id = 1;
+  // CloudEvents `type`, 1:1 (DESIGN.md 6).
+  string event_type = 2;
+  // Freie Metadaten; reservierte CE-Keys ohne Präfix: `source`, `subject`,
+  // `time`, `datacontenttype`, `dataschema`, `specversion` (DESIGN.md 6).
+  map<string, bytes> metadata = 3;
+  // Anwendungsdaten (z. B. JSON-Payload).
+  bytes payload = 4;
+}
+
+// Expected-Version-Semantik (DESIGN.md 5.4) für optimistische Concurrency:
+enum ExpectedVersionKind {
+  // ANY: keine Prüfung — Append immer erlaubt.
+  ANY = 0;
+  // NO_STREAM: Anfrage schlägt fehl, wenn der Stream bereits existiert.
+  NO_STREAM = 1;
+  // EXACT: Stream muss genau auf expected_version stehen (Version des
+  // letzten vorhandenen Events; 0 = „existiert nicht").
+  EXACT = 2;
+}
+
+// Append für genau einen Stream. Ein AppendRequest kann mehrere StreamAppends
+// enthalten — der gesamte Batch ist EINE Transaktion (alles-oder-nichts,
+// auch Multi-Stream).
+message StreamAppend {
+  // Ziel-Stream (`kategorie-id`).
+  string stream = 1;
+  // Art der Expected-Version-Prüfung.
+  ExpectedVersionKind expected_kind = 2;
+  // Nur für EXACT relevant: erwartete Stream-Version.
+  uint64 expected_version = 3;
+  // Events in Commit-Reihenfolge.
+  repeated NewEvent events = 4;
+}
+
+message AppendRequest {
+  // Der Batch: alle appends gemeinsam committen oder keines.
+  repeated StreamAppend appends = 1;
+}
+
+// Aufgezeichnetes Event (Server → Client) — Persistenz-Envelope.
+message RecordedEvent {
+  // Adresse im globalen Log (dicht ab 1); einzige Ordnungsquelle.
+  uint64 global_seq = 1;
+  // Commit-Zeitpunkt in Unix-Millis (Server-Uhr), rein informativ.
+  uint64 commit_ts = 2;
+  // Stream-Name (`kategorie-id`).
+  string stream = 3;
+  // Adresse im Stream (dicht ab 1).
+  uint64 stream_version = 4;
+  // Wie NewEvent.event_id.
+  bytes event_id = 5;
+  // Wie NewEvent.event_type.
+  string event_type = 6;
+  // Wie NewEvent.metadata.
+  map<string, bytes> metadata = 7;
+  // Wie NewEvent.payload.
+  bytes payload = 8;
+}
+
+// Antwort auf Append: der Batch wurde committet.
+message AppendResponse {
+  // Alle Events des Batches in global_seq-Ordnung.
+  repeated RecordedEvent events = 1;
+  // global_seq des ersten Events im Batch (leerer Batch: 0).
+  uint64 first_global_seq = 2;
+  // global_seq des letzten Events im Batch (leerer Batch: 0).
+  uint64 last_global_seq = 3;
+  // Commit-Zeitpunkt des Batches (Unix-Millis, Server-Uhr).
+  uint64 commit_ts = 4;
+}
+
+message ReadStreamRequest {
+  // Ziel-Stream. `$dead-<name>` ist erlaubt (T6.4); `$all`/`$kategorie`
+  // bleiben InvalidArgument.
+  string stream = 1;
+  // Ab dieser stream_version lesen (0 = vom Anfang); geliefert werden Events
+  // mit stream_version >= from_version, aufsteigend.
+  uint64 from_version = 2;
+  // Limit; 0 überlässt die Wahl des Limits dem Server.
+  uint32 max = 3;
+  // Leserichtung (T6.7); FORWARDS ist der Default (abwärtskompatibel zu
+  // M1-Clients, die das Feld nicht setzen).
+  ReadDirection direction = 4;
+}
+
+message ReadAllRequest {
+  // Ab dieser Position lesen: 0 = vom Anfang, sonst Events mit
+  // global_seq >= from_seq.
+  uint64 from_seq = 1;
+  // Limit; 0 überlässt die Wahl des Limits dem Server.
+  uint32 max = 2;
+  // Leserichtung (T6.7), Default vorwärts.
+  ReadDirection direction = 3;
+}
+
+// Leserichtung für ReadStream/ReadAll (T6.6/T6.7).
+enum ReadDirection {
+  // Aufsteigend ab from_version/from_seq (M1-Semantik).
+  FORWARDS = 0;
+  // Absteigend: ReadStream liefert die Versionen <= from_version absteigend,
+  // ReadAll die Seqs <= from_seq absteigend. from = 0 heißt hier „ab Head“
+  // (letzte Version bzw. last_global_seq). Paging rückwärts: nächste Seite
+  // mit from = kleinste gelieferte Position − 1; Ende bei leerer Seite
+  // bzw. kleinster vorhandener Position (Retention/Truncation beachten).
+  BACKWARDS = 1;
+}
+
+message ReadResult {
+  // Eine Seite. Leer = keine (weiteren) Events; Paging über die letzte
+  // gelieferte Position (stream_version bzw. global_seq).
+  repeated RecordedEvent events = 1;
+}
+
+// Ack-Modi für Subscriptions (DESIGN.md 7.3):
+enum AckMode {
+  // AUTO: der Checkpoint rückt mit dem Senden vor.
+  AUTO = 0;
+  // EXPLICIT: der Client ackt kumulativ verarbeitete Positionen
+  // (SubControl.ack); CheckpointConfirmed bestätigt die Annahme — der
+  // persistente Flush erfolgt asynchron.
+  EXPLICIT = 1;
+}
+
+// Server-seitiger Filter für Subscriptions: ein Event wird geliefert, wenn
+// ALLE gesetzten Kriterien erfüllen (leere/unsetzte Felder = keine
+// Einschränkung). Der Checkpoint rückt über JEDE betrachtete Position vor —
+// auch über gefilterte — sonst würde ein Resume den übersprungenen Bereich
+// neu scannen.
+message SubscriptionFilter {
+  // Event-Type-Matches (exakt, CloudEvents `type`).
+  repeated string event_types = 1;
+  // Event-Type-Präfixe (z. B. `order.`).
+  repeated string event_type_prefixes = 2;
+  // Stream-Präfix/Kategorie (z. B. `user-`, adressiert `$user`).
+  string stream_prefix = 3;
+  // CloudEvents `source`-Präfix (URN des emitierenden Systems — bewusst
+  // NICHT der Stream; DESIGN.md 6).
+  string source_prefix = 4;
+  // CloudEvents `subject` (typischerweise die Aggregate-ID).
+  string subject = 5;
+  // CE-Zeit-Filter (T6.12, RFC 3339) gegen den reservierten `time`-Key:
+  // time_from inklusive, time_to inklusive — halboffene Intervalle sind
+  // Sache des Aufrufers. Gilt für Catch-up und Live. Sobald ein Zeit-Filter
+  // gesetzt ist, verwirft er Events OHNE `time`-Key (dokumentiert).
+  string time_from = 6;
+  string time_to = 7;
+}
+
+// Erste (Pflicht-)Nachricht einer Subscription.
+message SubscribeStart {
+  // Name der Subscription. Leer = Ephemeral: der Client verwaltet die
+  // Position selbst (letzter gelieferter global_seq). Gesetzt = Named
+  // Subscription mit server-seitigem Checkpoint (LSM-Familie `sub-`,
+  // DESIGN.md 7.4): Die Konfiguration (start_seq, ack_mode, filter) entsteht
+  // beim ersten Connect und bleibt danach fix; spätere Connects resumen am
+  // server-seitigen Checkpoint. Genau EIN aktiver Consumer pro Name — das
+  // Stream-Ende gibt die Subscription frei.
+  string name = 1;
+  // Startposition: 0 = vom Anfang; sonst Catch-up ab global_seq >= start_seq.
+  // Nur wirksam beim Anlegen (erster Connect); beim Resume gilt der
+  // server-seitige Checkpoint.
+  uint64 start_seq = 2;
+  // Ack-Modus (AUTO/EXPLICIT).
+  AckMode ack_mode = 3;
+  // Server-seitiger Filter; wirksam beim Anlegen (Named) bzw. für die
+  // gesamte Lebensdauer (Ephemeral).
+  SubscriptionFilter filter = 4;
+  // Group-Konfiguration (T6.1): gesetzt mit enabled = true beim ANLEGEN
+  // (erster Connect oder CreateSubscription) → die Sub wird zur
+  // Consumer-Group (N gleichzeitige Member erlaubt). Bei bestehender Sub
+  // wird das Feld ignoriert — Änderungen laufen über UpdateSubscription.
+  GroupConfig group = 5;
+  // CE-Delivery-Form (T6.11): pro Subscription (Named + Ephemeral),
+  // wirksam beim Anlegen (Named) bzw. für die Lebensdauer (Ephemeral).
+  DeliveryMode delivery = 6;
+}
+
+// Steuer-Nachrichten des Clients nach SubscribeStart.
+message SubControl {
+  oneof control {
+    // Flow Control, nachrichtenorientiert (nicht byte-orientiert): der
+    // Server sendet maximal so viele Events, wie Credits offen sind.
+    uint32 credits = 1;
+    // Kumulative Bestätigung der verarbeiteten Position (global_seq);
+    // sinnvoll bei AckMode EXPLICIT. CheckpointConfirmed quittiert.
+    uint64 ack = 2;
+    // Negative Bestätigung (T6.3): nur bei AckMode EXPLICIT zulässig
+    // (sonst InvalidArgument); gilt für Named Subs allgemein — auch
+    // Single-Consumer und Group-Member.
+    Nack nack = 3;
+  }
+}
+
+// Negative Bestätigung eines Events (T6.3).
+message Nack {
+  // global_seq des Events, das nicht verarbeitet werden konnte. Muss
+  // in-flight (zugestellt, noch nicht geackt) sein, sonst InvalidArgument.
+  uint64 seq = 1;
+  // Folge-Aktion.
+  NackAction action = 2;
+}
+
+// Nack-Folgeaktionen (T6.3/T6.4).
+enum NackAction {
+  // Erneut zustellen: Versuchszähler am Event +1, Redelivery nach
+  // retry_delay_ms; ein abgelaufenes ack_timeout_ms wirkt wie RETRY-Nack.
+  RETRY = 0;
+  // Nicht erneut zustellen: sofort Dead-Letter (T6.4).
+  PARK = 1;
+}
+
+// Client → Server: die erste Nachricht MUSS SubscribeStart sein; danach
+// beliebig viele SubControl.
+message SubscribeRequest {
+  oneof request {
+    SubscribeStart start = 1;
+    SubControl control = 2;
+  }
+}
+
+// Consumer-Group-Konfiguration (T6.1/T6.2): eine Named Subscription mit
+// enabled = true ist eine Group — N Member dürfen gleichzeitig verbunden
+// sein; die Exklusivität gilt weiter für Named Subs ohne Group.
+message GroupConfig {
+  // true = Group (mehrere Member, Strategie-Dispatch); false = klassische
+  // Named Subscription (genau ein Consumer).
+  bool enabled = 1;
+  // Verteilungsstrategie; BY_STREAM ist der Default.
+  DispatchStrategy strategy = 2;
+  // Max. Zustellversuche pro Event (T6.3/T6.4); 0 = Server-Default (10).
+  // Beim Überschreiten → Dead-Letter.
+  uint32 max_deliver_count = 3;
+  // Wartezeit vor Redelivery nach RETRY-Nack (T6.3); 0 = Default (500 ms).
+  uint32 retry_delay_ms = 4;
+  // Zeitfenster für die Bestätigung nach Zustellung (T6.3); abgelaufen
+  // wirkt wie RETRY-Nack; 0 = Default (30 000 ms).
+  uint32 ack_timeout_ms = 5;
+}
+
+// Verteilungsstrategie einer Group (T6.2).
+enum DispatchStrategy {
+  // hash(stream) → Member: alle Events eines Streams in global_seq-Ordnung
+  // an genau einen Member (Default). Member-Disconnect remappt seine
+  // Streams (Work-Stealing; Duplikate deckt at-least-once).
+  BY_STREAM = 0;
+  // Freie Verteilung ohne Per-Stream-Ordnungsgarantie.
+  ROUND_ROBIN = 1;
+}
+
+// CE-Delivery-Form einer Subscription (T6.11): wie zugestellte Events auf
+// der Wire erscheinen — `EventBatch.events` (RAW) oder `EventBatch.ce_events`
+// (CE_JSON/CE_PROTO). RAW ist der abwärtskompatible Default.
+enum DeliveryMode {
+  // Persistenz-Envelope unverändert (M1-Semantik).
+  RAW = 0;
+  // CE-JSON-Dokument (CloudEvents JSON-Format, `data_base64` für die
+  // Payload) aus den reservierten Keys (DESIGN.md 6). Fehlende Keys bleiben
+  // leer — Empfehlung: CE-Strict am Stream kombinieren.
+  CE_JSON = 1;
+  // CloudEvent-Message (unten).
+  CE_PROTO = 2;
+}
+
+// CloudEvent für DeliveryMode CE_PROTO (T6.11): die CE-Attribute aus den
+// reservierten Metadaten-Keys (DESIGN.md 6); `id` (event_id als
+// hyphenated-UUID-String) und `type` (event_type) IMMER aus dem Envelope.
+// Fehlende reservierte Keys bleiben leer (Verhalten dokumentiert);
+// Extensions = freie Metadaten-Keys.
+message CloudEvent {
+  // CE `id` — event_id des Envelops (hyphenated UUID-String).
+  string id = 1;
+  // CE `source` (reservierter Key; leer, wenn beim Append nicht gesetzt).
+  string source = 2;
+  // CE `specversion` (reservierter Key).
+  string specversion = 3;
+  // CE `type` — immer event_type des Envelops.
+  string type = 4;
+  // CE `subject` (reservierter Key).
+  optional string subject = 5;
+  // CE `time` (reservierter Key, RFC 3339, unverändert weitergereicht).
+  optional string time = 6;
+  // CE `datacontenttype` (reservierter Key).
+  optional string datacontenttype = 7;
+  // CE `dataschema` (reservierter Key).
+  optional string dataschema = 8;
+  // CE `data` = payload des Envelops (Binary; ce_json kodiert es als
+  // `data_base64`).
+  bytes data = 9;
+  // Freie Metadaten-Keys als CE-Extensions (Werte sind Bytes; ce_json
+  // liefert sie als Strings, soweit UTF-8).
+  map<string, bytes> extensions = 10;
+}
+
+// Ein Block gelieferter Events in global_seq-Ordnung — Catch-up und live in
+// einem Strom. At-least-once: Crash bedeutet Wiederholung ab Checkpoint,
+// idempotente Handler sind Consumeraufgabe.
+message EventBatch {
+  // DeliveryMode RAW: die Events unverändert.
+  repeated RecordedEvent events = 1;
+  // DeliveryMode CE_JSON/CE_PROTO: die Events in CE-Form (T6.11). Je nach
+  // Delivery-Mode der Subscription ist GENAU EINES der beiden Felder
+  // gesetzt; Adressierung für Ack/Nack trägt CeEvent mit.
+  repeated CeEvent ce_events = 2;
+}
+
+// Zugestelltes Event in CE-Form (T6.11): CE-Attributwerte plus der
+// Envelope-Adressierung, die der Client für Ack/Nack und Resume braucht.
+message CeEvent {
+  // Adresse im globalen Log (für Ack/Nack, at-least-once-Handling).
+  uint64 global_seq = 1;
+  // Stream-Name (Aggregat-Adresse).
+  string stream = 2;
+  // Adresse im Stream.
+  uint64 stream_version = 3;
+  // Commit-Zeitpunkt (Unix-Millis, informativ).
+  uint64 commit_ts = 4;
+  oneof form {
+    // DeliveryMode CE_PROTO.
+    CloudEvent proto_form = 5;
+    // DeliveryMode CE_JSON: das CE-JSON-Dokument als Bytes
+    // (`data_base64`-Kodierung der Payload).
+    bytes json_form = 6;
+  }
+}
+
+// Rein informativ: Catch-up abgeschlossen, es folgen jetzt Live-Events.
+message LiveMarker {
+  // Letzte gelieferte/betrachtete Position.
+  uint64 at_seq = 1;
+}
+
+// Hält den Stream warm (Keep-Alive), keine Nutzlast.
+message Heartbeat {
+}
+
+// Bestätigt die ANNAHME eines Acks/Checkpoints; das persistente Flush in die
+// LSM erfolgt asynchron (~100 ms–1 s) — kein fsync pro Ack. Der Verlust eines
+// Flush-Fensters bedeutet Wiederholung (at-least-once).
+message CheckpointConfirmed {
+  // Übernommener Checkpoint (global_seq).
+  uint64 checkpoint = 1;
+}
+
+// Terminaler Grund für das Ende des Subscriptions-Streams — danach endet der
+// RPC; der Client entscheidet (z. B. Reset oder Parken).
+message Terminated {
+  // Menschenlesbare Kurzbeschreibung.
+  string reason = 1;
+  // Maschinell auswertbarer Grund, z. B. PositionExpired: Checkpoint vor
+  // frühester verfügbarer Position (Retention) — keine stillen Datenlücken.
+  ErrorDetail detail = 2;
+}
+
+// Server → Client.
+message SubMessage {
+  oneof message {
+    // Gelieferte Events (Catch-up und live).
+    EventBatch events = 1;
+    LiveMarker live_marker = 2;
+    Heartbeat heartbeat = 3;
+    CheckpointConfirmed checkpoint_confirmed = 4;
+    // Server-seitige Terminierung der Subscription.
+    Terminated terminated = 5;
+  }
+}
+
+// Rich-Error-Detail zu WRONG_EXPECTED_VERSION (Statuscode Aborted): die
+// Expected-Version-Prüfung dieses Appends ist fehlgeschlagen.
+message WrongExpectedVersionDetail {
+  // Stream der fehlgeschlagenen Prüfung.
+  string stream = 1;
+  // Erwartete Semantik (Spiegel der Anfrage).
+  ExpectedVersionKind expected_kind = 2;
+  // Nur für EXACT relevant: erwartete Stream-Version.
+  uint64 expected_version = 3;
+  // Ist-Zustand: true = Stream existiert.
+  bool stream_exists = 4;
+  // Tatsächliche Stream-Version zum Prüfzeitpunkt (0, wenn der Stream nicht
+  // existiert).
+  uint64 actual_version = 5;
+}
+
+// Rich-Error-Detail zu POSITION_EXPIRED (Statuscode OutOfRange): die
+// angefragte Position liegt vor der frühesten verfügbaren Position —
+// Retention hat den Log-Kopf abgeschnitten.
+message PositionExpiredDetail {
+  // Früheste noch verfügbare global_seq.
+  uint64 earliest_available = 1;
+}
+
+// Rich-Error-Detail zu UNIQUE_VIOLATION (Statuscode AlreadyExists,
+// M3.6.2): ein Event des Batches wollte den Claim (field, value) setzen,
+// den bereits ein ANDERER Stream hält — der GANZE Batch fällt (alles-
+// oder-nichts, transaktional im selben Commit). Claims-Modell (A7):
+// Release über den reservierten Metadaten-Key `unique_release=true`,
+// Re-Claim durch denselben Stream ist erlaubt.
+message UniqueViolationDetail {
+  // Metadaten-Key (aus StreamMetadata.unique_fields), dessen Wert den
+  // Claim verletzt.
+  string field = 1;
+  // Claimter Wert (UTF-8 ohne NUL — Werte mit NUL lehnt die Validierung
+  // an den API-Kanten mit InvalidArgument ab, M3.4).
+  string value = 2;
+  // Stream, der den Claim aktuell hält.
+  string owner_stream = 3;
+  // global_seq des Events, mit dem der Owner den Claim angelegt hat.
+  uint64 owner_seq = 4;
+}
+
+// Rich-Error-Detail zum Zustand einer Projektion (M3.6.4): getragen von
+// WaitForProjection im Timeout-Fall (DeadlineExceeded) und wenn die
+// Projektion bei Aufruf oder während des Wartens FAILED/STOPPED ist
+// (FailedPrecondition) — der Client sieht Name, Checkpoint, Status und
+// Fehlertext ohne zweite RPC.
+message ProjectionStatusDetail {
+  // Projektions-Name.
+  string name = 1;
+  // Checkpoint zum Fehlerzeitpunkt (alle Events <= checkpoint sind
+  // angewendet).
+  uint64 checkpoint = 2;
+  // Status zum Fehlerzeitpunkt (ProjectionStatus, siehe M3-Block unten).
+  ProjectionStatus status = 3;
+  // Fehlertext bei FAILED, sonst leer.
+  string error = 4;
+}
+
+// Rich-Error-Detail zu UNAUTHENTICATED (M4.4): fehlendes, ungültiges oder
+// abgelaufenes Token. Trägt nur den maschinell auswertbaren Grund — NIE
+// Secrets oder Token-Teile; der Principal (`sub`) läuft in Logs/Spans,
+// nicht im Detail (M4.4).
+message AuthErrorDetail {
+  // Maschinenlesbarer Grund: z.B. "missing_token", "malformed", "bad_signature",
+  // "expired", "not_yet_valid", "wrong_issuer", "wrong_audience", "jwks_unavailable".
+  string reason = 1;
+}
+
+// Rich-Error-Detail zu Backup/Restore-Fehlern (M4.5.2): Ziel-Kollision
+// (aktives Datenverzeichnis, nicht-leeres Ziel), Session-Konflikt (zweite
+// Backup-Session, laufender Restore blockiert Backup), Prüfsummen- oder
+// Vollständigkeitsfehler im Restore-Strom. Trägt den maschinenlesbaren
+// Grund ohne Pfadangaben; die Code-Wahl trifft der Server (T8.8),
+// typisch FailedPrecondition. Befüllt wird das Detail server-seitig
+// (T8.8) — wie die übrigen Details ohne Error-Ursprung über
+// error_details::status_with_detail.
+message BackupErrorDetail {
+  // Maschinenlesbarer Grund: z.B. "session_busy", "restore_in_progress",
+  // "target_active_dir", "target_not_empty", "checksum_mismatch",
+  // "incomplete_stream", "recovery_probe_failed".
+  string reason = 1;
+}
+
+// Maschinell auswertbares Rich-Error-Detail. Wird prost-encodiert als ERSTE
+// Detail-Bytes in tonic::Status.details() gelegt — bewusst KEIN
+// google.rpc.Any; Begründung und Kodierung:
+// crates/replaydb-proto/src/error_details.rs.
+message ErrorDetail {
+  oneof detail {
+    WrongExpectedVersionDetail wrong_expected_version = 1;
+    PositionExpiredDetail position_expired = 2;
+    UniqueViolationDetail unique_violation = 3;
+    ProjectionStatusDetail projection_status = 4;
+    AuthErrorDetail auth_error = 5;
+    BackupErrorDetail backup_error = 6;
+  }
+}
+
+message GetStreamInfoRequest {
+  // Gesuchter Stream.
+  string stream = 1;
+}
+
+// Per-Stream-Metadaten (Persistenz via LSM-Familie `meta-`, DESIGN.md 7.4).
+// Ungesetzte optionale Felder (proto3-Feldpräsenz) = keine Vorgabe; der
+// Server löst gegen die globalen Defaults auf.
+message StreamMetadata {
+  // Durability-Level des Streams (DESIGN.md 3); ALWAYS (=0) ist der
+  // proto3-Default.
+  FsyncLevel fsync = 1;
+  // Nur für fsync = PERIODIC: fsync-Intervall in Millisekunden; niemals
+  // Teile eines Batches.
+  uint64 fsync_periodic_ms = 2;
+  // Strikte CloudEvents-Validierung: Append fails, wenn `id`, `source`,
+  // `specversion` oder `type` fehlen (DESIGN.md 6.4).
+  bool ce_strict = 3;
+  // Retention: max. Anzahl Events pro Stream (Wirken ab M2, Format ab jetzt).
+  optional uint64 max_count = 4;
+  // Retention: max. Alter der Events in Millisekunden.
+  optional uint64 max_age_ms = 5;
+  // Truncation-Wasserzeichen (T6.9): alle stream_versionen < truncate_before
+  // gelten als trunciert — Reads clampen auf die früheste verfügbare
+  // Version (leer, wenn alles trunciert). Ungesetzt/0 = keine Truncation.
+  // Versionen werden nie neu vergeben: Head-Map und Expected-Version sind
+  // unberührt. max_count/max_age materialisiert der Scavenging-Lauf (T6.10)
+  // hierher.
+  optional uint64 truncate_before = 6;
+  // Unique-Constraints (M3.6.2, A2/A7): Metadaten-Keys, deren Werte ein
+  // Stream exklusiv claimt (Claims-Modell). Leer = keine Constraints.
+  // Der Claim entsteht im Append-Lock ohne WASM aus dem Metadaten-Wert;
+  // fehlt das Feld im Event, gibt es weder Claim noch Fehler. Ein Claim
+  // auf einen Wert, den ein ANDERER Stream hält → AlreadyExists +
+  // UniqueViolationDetail, der ganze Batch fällt. Release über den
+  // reservierten Metadaten-Key `unique_release=true`, Re-Claim durch
+  // denselben Stream erlaubt (Value wird aktualisiert).
+  repeated string unique_fields = 7;
+}
+
+// Durability-Level (DESIGN.md 3): globaler Default, per Stream über Metadaten
+// übersteuerbar.
+enum FsyncLevel {
+  // fsync vor Ack — acked = durable.
+  ALWAYS = 0;
+  // fsync alle fsync_periodic_ms Millisekunden.
+  PERIODIC = 1;
+  // Nur OS-Page-Cache: überlebt Prozess-Crash (`kill -9`), nicht
+  // Kernel-Panik/Stromausfall.
+  NEVER = 2;
+}
+
+// Info über einen Stream.
+message StreamInfo {
+  // Stream-Name.
+  string stream = 1;
+  // false = Stream existiert (noch) nicht — kein Fehlerfall.
+  bool exists = 2;
+  // Letzte stream_version (0, wenn nicht existent).
+  uint64 last_version = 3;
+  // Letzte globale Sequenz im Stream (0, wenn nicht existent).
+  uint64 last_global_seq = 4;
+  // Aktuelle Metadaten des Streams.
+  StreamMetadata metadata = 5;
+  // Früheste VERFÜGBARE Version (T6.9): 0 = Stream existiert nicht; sonst
+  // die früheste nicht-truncierte Version (mind. 1; kann > last_version
+  // sein, wenn alles trunciert ist — dann liefern Reads leer).
+  uint64 first_available_version = 6;
+}
+
+message SetStreamMetadataRequest {
+  // Ziel-Stream.
+  string stream = 1;
+  // Vollständige Ersetzung der Stream-Metadaten.
+  StreamMetadata metadata = 2;
+}
+
+// ---- Subscription-Management (M2, T6.5) ----
+
+// Vollständige Konfiguration beim Anlegen (CreateSubscription). Der
+// `sub-`-Value ist opak und versioniert (Server encodiert); diese Message
+// ist die Wire-Form.
+message SubscriptionConfig {
+  // Name der Subscription (leer = InvalidArgument).
+  string name = 1;
+  // Startposition; 0 = vom Anfang. Nur beim Anlegen wirksam (Resume folgt
+  // immer dem Checkpoint).
+  uint64 start_seq = 2;
+  // Ack-Modus (AUTO/EXPLICIT).
+  AckMode ack_mode = 3;
+  // Server-seitiger Filter.
+  SubscriptionFilter filter = 4;
+  // Group-Konfiguration; leer/None = keine Group.
+  optional GroupConfig group = 5;
+  // CE-Delivery-Form; Default RAW.
+  DeliveryMode delivery = 6;
+}
+
+message CreateSubscriptionRequest {
+  SubscriptionConfig config = 1;
+}
+
+// Änderbare Felder einer bestehenden Subscription — nur wenn inaktiv (kein
+// Member verbunden), sonst FailedPrecondition. Position ändert
+// ResetSubscription; start_seq ist nicht änderbar.
+message UpdateSubscriptionRequest {
+  string name = 1;
+  AckMode ack_mode = 2;
+  SubscriptionFilter filter = 3;
+  optional GroupConfig group = 4;
+  DeliveryMode delivery = 5;
+}
+
+message DeleteSubscriptionRequest {
+  string name = 1;
+  // true: die Dead-Letter-Queue ($dead-<name>) ebenfalls löschen
+  // (per Truncation-Wasserzeichen, T6.9 — physikalisch räumt Scavenging).
+  bool delete_dlq = 2;
+}
+
+message DeleteSubscriptionResponse {
+  // Subscription-State gelöscht (false, wenn es sie nicht gab — kein
+  // Fehler, idempotent).
+  bool deleted = 1;
+  // true, wenn delete_dlq gesetzt war und eine DLQ existierte.
+  bool dlq_deleted = 2;
+}
+
+message GetSubscriptionInfoRequest {
+  string name = 1;
+}
+
+// Zustand einer Subscription (Antwort aller Management-RPCs). Unbekannter
+// Name → NotFound.
+message SubscriptionInfo {
+  string name = 1;
+  // Letzte betrachtete Position (geliefert ODER gefiltert); Resume ab
+  // checkpoint + 1. Bei Groups: kleinste unackte Position − 1, kumulativ
+  // über alle Member (T6.1).
+  uint64 checkpoint = 2;
+  // Startposition beim Anlegen (informativ).
+  uint64 start_seq = 3;
+  AckMode ack_mode = 4;
+  SubscriptionFilter filter = 5;
+  // Group-Konfiguration; None = keine Group.
+  optional GroupConfig group = 6;
+  // CE-Delivery-Form.
+  DeliveryMode delivery = 7;
+  // true, wenn gerade Member verbunden sind.
+  bool active = 8;
+  // Anzahl verbundener Member (0/1 ohne Group).
+  uint32 members = 9;
+  // Größe der unerledigten Dead-Letters (T6.4).
+  uint64 dlq_count = 10;
+}
+
+message ResetSubscriptionRequest {
+  string name = 1;
+  // Neue Checkpoint-Position (auch frühere); Resume ab position + 1.
+  uint64 position = 2;
+}
+
+// Dead-Letter-Verwaltung (T6.4): `seqs` identifiziert Einträge über IHREN
+// EIGENEN global_seq — genau so, wie ReadStream($dead-<name>) sie liefert.
+// Leere Liste = alle unerledigten.
+message ReplayDeadLettersRequest {
+  string name = 1;
+  repeated uint64 seqs = 2;
+}
+
+message ResolveDeadLettersRequest {
+  string name = 1;
+  repeated uint64 seqs = 2;
+}
+
+// Ergebnis von Replay/ResolveDeadLetters.
+message DeadLetterOpResponse {
+  // Anzahl tatsächlich erledigter Einträge (replayed bzw. resolved).
+  uint64 count = 1;
+  // Verbleibende unerledigte Dead-Letters.
+  uint64 remaining = 2;
+}
+
+// ---- Projektions-Management (M3, T7.8/T7.9) ----
+
+// Lebenszyklus-Status einer Projektion (M3.6.6). RUNNING ist der proto3-
+// Default (Feldwert 0): ein ungesetztes Status-Feld dekodiert als RUNNING.
+enum ProjectionStatus {
+  // Läuft: der Executor ist aktiv, der Checkpoint rückt (Catch-up über
+  // read_all, dann nahtlos live — M2-Muster).
+  RUNNING = 0;
+  // Inaktiv: konfiguriert, aber angehalten; Update/Delete/Reset sind
+  // erlaubt.
+  STOPPED = 1;
+  // Fehlgeschlagen: der letzte Schritt endete mit Handler-Fehler, Trap
+  // oder Limit-Verstoß (Fehlertext in ProjectionInfo.error), oder die
+  // Start-/Checkpoint-Position liegt unter der frühesten verfügbaren
+  // Position (Retention → PositionExpiredDetail). Kein Auto-Retry in v1:
+  // StartProjection resumt ab Checkpoint, ResetProjection baut neu.
+  FAILED = 2;
+}
+
+// Ausführungs-Limits einer Projektion (Sandbox, M3.5): Jedes Feld 0/leer =
+// Server-Default aus der ServerConfig. Die Durchsetzung erfolgt im
+// Executor (T7.6); ein Verstoß (Endlosschleife, OOM, Limits) beendet den
+// Schritt sauber mit Fehler → Projektion FAILED, nichts committet.
+message ProjectionLimits {
+  // Max. Hauptspeicher der WASM-Sandbox (wasmtime ResourceLimiter),
+  // Bytes.
+  uint64 memory_bytes = 1;
+  // CPU-Budget pro Event in Epoch-Ticks (Epoch-Interrupt, M3.5).
+  uint64 epoch_ticks = 2;
+  // Max. Anzahl Host-Writes (set-state/delete-state/set-index/
+  // delete-index) pro Schritt (ein Schritt = ein Event, M3.6.1).
+  uint64 writes_per_event = 3;
+  // Max. Größe eines State-/Index-Keys, Bytes (0x00 im Key ist verboten,
+  // M3.4).
+  uint64 max_key_bytes = 4;
+  // Max. Größe eines State-Werts, Bytes.
+  uint64 max_value_bytes = 5;
+}
+
+// Anlegen einer Projektion (bewusste Konfiguration — es gibt KEIN
+// Auto-Create, M3.6.6). CreateProjection STARTET die Projektion sofort:
+// die Antwort liefert Status RUNNING, der Executor nimmt Catch-up ab
+// start_seq auf und wechselt dann nahtlos in den Live-Betrieb.
+message CreateProjectionRequest {
+  // Name der Projektion (leer → InvalidArgument). Eindeutig pro Server
+  // (bestehender Name → AlreadyExists); zugleich der Namensraum des Read
+  // Models (`rm-<name>`, M3.4).
+  string name = 1;
+  // WASM-Component-Bytes (wasmtime Component Model, WIT-World
+  // `replaydb:projection@1.0.0`, M3.5). Der Server prüft das Modul und
+  // legt es als `data/projections/<name>-<sha256>.wasm` atomar ab
+  // (tmp + fsync + rename); ungültiges/inkompatibles Modul →
+  // InvalidArgument.
+  bytes wasm_bytes = 2;
+  // Server-seitiger Filter (M2-SubscriptionFilter, unverändert
+  // wiederverwendet): nur passende Events erreichen den Handler;
+  // None/leer = keine Filterung. Der Checkpoint rückt auch über
+  // gefilterte Events (M1-Regel).
+  SubscriptionFilter filter = 3;
+  // Startposition: 0 = ab earliest_global_seq; sonst Catch-up ab
+  // global_seq >= start_seq. Liegt die Startposition unter der frühesten
+  // verfügbaren Position (Retention) → FAILED mit PositionExpiredDetail
+  // (M3.6.6).
+  uint64 start_seq = 4;
+  // Ausführungs-Limits; None/Felder 0 = Server-Defaults.
+  ProjectionLimits limits = 5;
+}
+
+// Änderbare Felder einer bestehenden Projektion — nur wenn inaktiv
+// (STOPPED/FAILED), sonst FailedPrecondition. Ungesetzte Felder (None)
+// bleiben unverändert; eine gesetzte SubscriptionFilter ersetzt den alten
+// Filter vollständig (leerer Filter = keine Filterung). start_seq ist
+// nicht änderbar — die Position ändert ResetProjection.
+message UpdateProjectionRequest {
+  // Ziel-Projektion (unbekannt → NotFound).
+  string name = 1;
+  // Neues WASM-Modul; None = unverändert.
+  optional bytes wasm_bytes = 2;
+  // Neuer Filter; None = unverändert.
+  optional SubscriptionFilter filter = 3;
+  // Neue Limits (vollständige Ersetzung); None = unverändert, gesetzte
+  // Felder 0 = Server-Defaults.
+  optional ProjectionLimits limits = 4;
+}
+
+message DeleteProjectionRequest {
+  // Ziel-Projektion.
+  string name = 1;
+}
+
+message DeleteProjectionResponse {
+  // false, wenn es die Projektion nicht gab — kein Fehler, idempotent.
+  bool deleted = 1;
+}
+
+message StartProjectionRequest {
+  // Ziel-Projektion (unbekannt → NotFound).
+  string name = 1;
+}
+
+message StopProjectionRequest {
+  // Ziel-Projektion (unbekannt → NotFound).
+  string name = 1;
+}
+
+// Checkpoint-Reset einer inaktiven Projektion: Checkpoint = to_seq +
+// Vakuum (Read-Model-Einträge mit step_seq > to_seq werden tombstoned,
+// M3.6.1); der Wiederaufbau passiert beim nächsten Start (Resume ab
+// to_seq + 1). Crash-sicher: jeder Zwischenstand konvergiert zum
+// Ziel-Stand (T7.3).
+message ResetProjectionRequest {
+  // Ziel-Projektion (unbekannt → NotFound).
+  string name = 1;
+  // Neuer Checkpoint (auch frühere Position): alle Events <= to_seq
+  // gelten als angewendet. 0 = voller Rebuild (Resume ab Position 1 —
+  // liegt diese unter der frühesten verfügbaren Position → FAILED mit
+  // PositionExpiredDetail).
+  uint64 to_seq = 2;
+}
+
+message GetProjectionInfoRequest {
+  // Ziel-Projektion.
+  string name = 1;
+}
+
+// Zustand einer Projektion — Antwort ALLER Projektions-RPCs. Unbekannter
+// Name → NotFound.
+message ProjectionInfo {
+  // Projektions-Name.
+  string name = 1;
+  // Laufzeit-Status (RUNNING/STOPPED/FAILED).
+  ProjectionStatus status = 2;
+  // Checkpoint: alle Events <= checkpoint sind angewendet; Resume ab
+  // checkpoint + 1 (M3.6.1).
+  uint64 checkpoint = 3;
+  // last_global_seq − checkpoint: wie weit die Projektion hinter dem
+  // Log-Head liegt (0 = am Head). Diagnose für Eventual Consistency —
+  // die Brücke ist WaitForProjection (M3.6.5).
+  uint64 lag = 4;
+  // sha256 des WASM-Moduls, hex-enkodiert (lowercase) — benennt die
+  // Datei `data/projections/<name>-<sha256>.wasm` (M3.4).
+  string wasm_sha256 = 5;
+  // Konfigurierter Filter (None = keine Filterung).
+  SubscriptionFilter filter = 6;
+  // Konfigurierte Limits (Felder 0 = Server-Defaults).
+  ProjectionLimits limits = 7;
+  // Fehlertext des letzten Fehlers (gesetzt bei FAILED, sonst leer).
+  string error = 8;
+  // Kumulative Zähler seit Anlegen (persistiert in `proj-`):
+  // Erfolgreich angewendete Schritte (ein Schritt = ein Event, M3.6.1).
+  uint64 events_processed = 9;
+  // Fehlgeschlagene Schritte (Handler-Fehler/Trap/Limit-Verstoß); jeder
+  // beendet die Projektion mit FAILED (kein Auto-Retry in v1).
+  uint64 events_failed = 10;
+  // Startposition beim Anlegen (informativ; die laufende Position ist
+  // checkpoint, Änderungen laufen über ResetProjection).
+  uint64 start_seq = 11;
+}
+
+// ---- Query-API & append-then-wait (M3, T7.8/T7.10/T7.11) ----
+
+// Liest EINEN State-Eintrag des Read Models (M3.5 get-state).
+message GetModelRequest {
+  // Projektions-Name (unbekannt → NotFound).
+  string projection = 1;
+  // State-Key.
+  string key = 2;
+}
+
+message GetModelResponse {
+  // false = Key nicht vorhanden (kein Fehler); value ist dann leer.
+  bool found = 1;
+  // State-Wert (opake Bytes der Projektion).
+  bytes value = 2;
+}
+
+// Aufsteigender State-Scan. Die Sortierung ist byte-lexikographisch —
+// genau die Sortierung der LSM-Keys (M3.4); from_key ist daher EXKLUSIV.
+message ScanModelsRequest {
+  // Projektions-Name (unbekannt → NotFound).
+  string projection = 1;
+  // Exklusive Untergrenze: geliefert werden Einträge mit key >
+  // from_key ("" = vom Anfang). Paging: nächster Aufruf mit dem zuletzt
+  // gelieferten key als from_key (M3.6.5).
+  string from_key = 2;
+  // Max. Anzahl gelieferter Einträge; 0 = Server-Default (1000,
+  // ServerConfig, M3.6.5).
+  uint32 limit = 3;
+}
+
+// Eintrag des Read Models — Strom-Element von ScanModels und IndexQuery.
+message ModelEntry {
+  // State-Key.
+  string key = 1;
+  // State-Wert (opake Bytes der Projektion).
+  bytes value = 2;
+}
+
+// Index-Abfrage (M3.6.5): der Server löst die passenden Index-Einträge
+// (`rm-`-Index, M3.4) zum State-Eintrag auf und liefert diesen als
+// ModelEntry. Fehlende State-Keys werden ÜBERSPRUNGEN (dokumentiert —
+// die Projektion hält ihren Index selbst konsistent). Ablieferung
+// aufsteigend nach (value, target-key), byte-lexikographisch (M3.4).
+message IndexQueryRequest {
+  // Projektions-Name (unbekannt → NotFound).
+  string projection = 1;
+  // Index-Name (M3.5 set-index).
+  string index = 2;
+  // Gesuchter Wert: exakt (prefix = false) oder Präfix (prefix = true).
+  string value = 3;
+  // true = Präfix-Match über value.
+  bool prefix = 4;
+  // Max. Anzahl gelieferter Einträge; 0 = Server-Default (1000,
+  // ServerConfig).
+  uint32 limit = 5;
+}
+
+// Blockierendes Warten auf den RAM-Checkpoint einer Projektion
+// (append-then-wait, M3.6.4). Typischer Fluss: Append → last_global_seq
+// → WaitForProjection → Query sieht die eigenen Writes.
+message WaitForProjectionRequest {
+  // Ziel-Projektion (unbekannt → NotFound).
+  string name = 1;
+  // Ziel-Position (global_seq): Rückkehr, sobald checkpoint >= seq.
+  // 0 = trivial erfüllt (sofortige Rückkehr mit dem Ist-Stand).
+  uint64 seq = 2;
+  // Max. Wartezeit in Millisekunden; 0 = Server-Default (ServerConfig).
+  // Ablauf → DeadlineExceeded + projection_status-Rich-Detail.
+  uint64 timeout_ms = 3;
+}
+
+message WaitForProjectionResponse {
+  // Aktueller Checkpoint der Projektion bei Rückkehr (>= seq der
+  // Anfrage; bei seq = 0 der Ist-Stand).
+  uint64 checkpoint = 1;
+}
+
+// ---- Snapshots (M3, T7.4/T7.8) ----
+
+// Setzt den einzigen Snapshot eines Streams (überschreibt einen
+// bestehenden). Client-supplied, opake Bytes (A8) — die DB kennt keine
+// Aggregat-Schemas. DURABLE bei Ack: synchroner Flush + fsync (M3.6.3,
+// bewusst anders als Subscription-Checkpoints).
+message SetSnapshotRequest {
+  // Ziel-Stream (unbekannt → NotFound).
+  string stream = 1;
+  // Versions-Bindung: der Stream muss diese stream_version bereits
+  // erreicht haben, sonst FailedPrecondition (M3.6.3).
+  uint64 version = 2;
+  // Opake Snapshot-Bytes. Größe begrenzt durch ServerConfig
+  // max_snapshot_bytes (Default 1 MiB, M3.6.3); Überschreitung →
+  // InvalidArgument.
+  bytes payload = 3;
+}
+
+// Bestätigung des durable gespeicherten Snapshots.
+message SetSnapshotResponse {
+  // Stream des Snapshots.
+  string stream = 1;
+  // Gespeicherte Version (= Anfrage).
+  uint64 version = 2;
+}
+
+message GetSnapshotRequest {
+  // Ziel-Stream.
+  string stream = 1;
+}
+
+// Snapshot eines Streams; found = false, wenn keiner existiert (kein
+// Fehler). Basis des SDK-Replay-Helfers: Snapshot laden + ReadStream ab
+// version + 1; Lücke erkannt (first_available_version > version + 1) →
+// Snapshot unbrauchbar → Replay von vorn (M3.6.3).
+message SnapshotInfo {
+  // Stream-Name.
+  string stream = 1;
+  // false = kein Snapshot vorhanden.
+  bool found = 2;
+  // Version, an die der Snapshot gebunden ist (0, wenn found = false).
+  uint64 version = 3;
+  // Opake Snapshot-Bytes (leer, wenn found = false).
+  bytes payload = 4;
+  // Früheste VERFÜGBARE stream_version (Truncation/Retention, T6.9 —
+  // gleiche Semantik wie StreamInfo.first_available_version; 0 = Stream
+  // existiert nicht).
+  uint64 first_available_version = 5;
+}
+
+message DeleteSnapshotRequest {
+  // Ziel-Stream.
+  string stream = 1;
+}
+
+message DeleteSnapshotResponse {
+  // false, wenn kein Snapshot existierte — kein Fehler, idempotent.
+  bool deleted = 1;
+}
+
+// ---- Admin: Stats & Stream-Listing (M4, T8.7/T8.4) ----
+
+// Anfrage an ServerStats: leer — der Server aggregiert seinen Zustand
+// ohne Parameter (Momentaufnahme zum Abfragezeitpunkt).
+message ServerStatsRequest {
+}
+
+// Server-Statistik (Antwort auf ServerStats): Engine-Zähler aus
+// `Engine::stats()` (T8.4) plus Server-Aggregate. Alles Ist-Werte zum
+// Abfragezeitpunkt (Gauges) — OTel mappt periodisch dieselben Quellen
+// auf die Metrik-Namen aus M4.5.3; dieser RPC ist die punktuelle,
+// rollengebundene Abfrage derselben Zahlen.
+message ServerStatsResponse {
+  // Letzte global_seq des Logs (0 = leer).
+  uint64 last_global_seq = 1;
+  // Früheste VERFÜGBARE global_seq (Retention/Scavenging, T6.8/T6.10).
+  uint64 earliest_global_seq = 2;
+  // Index-High-Water: letzte vom Indexer verarbeitete Position
+  // (LSM-MANIFEST, T3.3).
+  uint64 index_high_water = 3;
+  // last_global_seq − index_high_water: wie weit der Indexer hinter dem
+  // Log-Head liegt (0 = am Head).
+  uint64 index_lag = 4;
+  // Aktuelle Größe der LSM-Memtable, Bytes.
+  uint64 memtable_bytes = 5;
+  // Anzahl Events im Tail-Buffer (read-your-writes-Brücke, T2.3).
+  uint64 tail_events = 6;
+  // Belegte Bytes der Log-Segmente.
+  uint64 log_bytes = 7;
+  // Anzahl Log-Segmente.
+  uint64 log_segments = 8;
+  // Anzahl LSM-Runs (index/).
+  uint64 index_runs = 9;
+  // Belegte Bytes der LSM-Runs (index/).
+  uint64 index_bytes = 10;
+  // Aktive Subscriptions (Server-Aggregat: Subscriptions mit mind. einem
+  // verbundenen Member; Gruppen zählen einmal).
+  uint64 subscriptions_active = 11;
+  // Aktive Projektionen (Status RUNNING, Server-Aggregat).
+  uint64 projections_active = 12;
+  // Uptime des Server-Prozesses in Sekunden.
+  uint64 uptime_seconds = 13;
+}
+
+// Stream-Listing über die Head-Map (T8.4): Präfix-Filter und Cursor-
+// Paging mit derselben Semantik wie `Engine::list_streams(prefix,
+// after, max)`.
+message ListStreamsRequest {
+  // Nur Streams mit diesem Präfix liefern (leer = alle). Kategorien
+  // sind damit adressierbar (`user-` → die Streams der Kategorie
+  // `$user`).
+  string prefix = 1;
+  // EXKLUSIVER Cursor: geliefert werden Streams lexikographisch NACH
+  // after ("" = vom Anfang). Paging: nächster Aufruf mit dem zuletzt
+  // gelieferten Stream-Namen als after (Muster wie
+  // ScanModelsRequest.from_key). Kopf-Codierung („$all“) ist kein
+  // Stream und erscheint nicht.
+  string after = 2;
+  // Max. Anzahl gelieferter Einträge; 0 überlässt die Wahl des Limits
+  // dem Server.
+  uint32 max = 3;
+}
+
+// Antwort auf ListStreams: eine Seite StreamInfos, aufsteigend nach
+// Stream-Name sortiert (byte-lexikographisch — die Head-Map-Ordnung);
+// leere Seite = keine (weiteren) Streams unter prefix/after.
+message ListStreamsResponse {
+  repeated StreamInfo streams = 1;
+}
+
+// ---- Admin: Backup/Restore (M4, T8.7; B5/B6, M4.5.2) ----
+
+// Anfrage an Backup: leer — die Backup-Session nimmt keine Parameter
+// an; es ist immer nur EINE Session zur Zeit erlaubt (parallele zweite
+// Anfrage → FailedPrecondition mit backup_error-Detail).
+message BackupRequest {
+}
+
+// Strom-Element des Backup (Server-Streaming): GENAU EIN Header als
+// erste Nachricht, danach die Dateiinhalte als Chunks — dateiweise
+// sequenziell, in der Reihenfolge von BackupHeader.files. Ein langsamer
+// Consumer ist erlaubt: der Lösch-Pin (B5) hält die gepinnten Dateien
+// bis zum Ende der Session.
+message BackupMessage {
+  oneof kind {
+    // Erste (und einzige) Header-Nachricht des Stroms.
+    BackupHeader header = 1;
+    // Dateiinhalt-Blöcke; alle Chunks einer Datei liegen am Stück.
+    BackupChunk chunk = 2;
+  }
+}
+
+// Fixierter Grenz-Stand des Backups (B5): nach `flush_now()` aus dem
+// log-Manifest (next_global_seq) und dem LSM-MANIFEST (last_indexed_seq)
+// übernommen; zu diesem Stand ist alles kopierte immutable. Die Felder
+// sind zugleich die Restore-Verifikationsbasis (M4.5.2).
+message BackupHeader {
+  // Format-Version des Backup-Stroms; aktuell 1. Erweiterungspunkt für
+  // inkrementelle Backups/Kompression (M4.8) — Restore lehnt fremde
+  // Versionen ab (backup_error).
+  uint32 format_version = 1;
+  // Engine-Version, die den Stand geschrieben hat (Upgrade-/Rollback-
+  // Runbook, M4.5.5).
+  string engine_version = 2;
+  // Nächste global_seq des fixierten Standes (log-Manifest).
+  uint64 next_global_seq = 3;
+  // Früheste VERFÜGBARE global_seq des Standes (Retention-Lage im
+  // Moment der Grenzfixierung).
+  uint64 earliest_global_seq = 4;
+  // Letzte indizierte Position des Standes (LSM-MANIFEST).
+  uint64 last_indexed_seq = 5;
+  // Dateifest des Standes: alles, was der Restore schreibt — Pfade
+  // relativ zum data-dir, in Copy-/Stream-Reihenfolge.
+  repeated BackupFile files = 6;
+}
+
+// Eine Datei des Backup-Fests (B5 Schritt 4): manifest, Segmente +
+// .idx-Sidecars, Runs, IMAN, headmap.ckpt als Beigabe.
+message BackupFile {
+  // Pfad relativ zum data-dir (z. B. "manifest",
+  // "log/00000000000000000000.log", "index/MANIFEST"), mit '/'
+  // getrennt, ohne führenden Slash.
+  string path = 1;
+  // Größe der Datei in Bytes zum Backup-Zeitpunkt.
+  uint64 size = 2;
+  // SHA-256 der Datei als 32 ROH-Bytes (hex nur in menschlichen
+  // Ausgaben; Restore vergleicht Bytewert).
+  bytes sha256 = 3;
+}
+
+// Ein Dateiinhalt-Block des Backup-Stroms: data sind ~1 MiB; der
+// Server liest die gepinnte Datei in Blöcken dieser Größe. Die
+// verketteten data-Bytes je path ERGEBEN exakt BackupFile.size.
+message BackupChunk {
+  // Pfad wie im zugehörigen BackupFile (Header oder RestoreStart).
+  string path = 1;
+  // Blockinhalt (~1 MiB); leerer Block nur für leere Dateien.
+  bytes data = 2;
+}
+
+// Strom-Element des Restore (Client-Streaming, B6): dieselbe Form wie
+// der Backup-Strom — RestoreStart als ERSTE Nachricht (Ziel +
+// BackupHeader), danach BackupChunk je Datei in Header.files-Ordnung.
+message RestoreMessage {
+  oneof kind {
+    // Erste (und einzige) Start-Nachricht des Stroms.
+    RestoreStart start = 1;
+    // Dateiinhalt-Blöcke (Wiederverwendung von BackupChunk — derselbe
+    // Datenstrom, nur die Richtung kehrt sich um).
+    BackupChunk chunk = 2;
+  }
+}
+
+// Start des Restore: Ziel-Verzeichnis am SERVER-Host (nie client-
+// seitig) plus der BackupHeader des mitgestreamten Standes. Ziel-Regeln
+// (M4.5.2): nie das aktive Datenverzeichnis, nie ein nicht-leeres
+// Verzeichnis — Verstoß → FailedPrecondition + backup_error, und der
+// Server schreibt erst nach Bestehen der Regeln.
+message RestoreStart {
+  // Ziel-Verzeichnis (Server-Host-Pfad), muss leer/nicht existent und
+  // nicht das aktive data-dir sein.
+  string target_dir = 1;
+  // Header des Standes: Dateifest + Grenz-Seqs; verifiziert je Datei
+  // (SHA-256, Größe) und ist Basis der Recovery-Probe.
+  BackupHeader header = 2;
+}
+
+// Antwort auf Restore (M4.5.2): der wiederhergestellte Stand nach
+// grüner Recovery-Probe (`Engine::open` auf dem Ziel, Invarianten
+// geprüft, Engine geschlossen). Fehlerfälle (Prüfsumme, Unvollständ-
+// keit, Ziel-Regeln) terminieren den RPC mit Status + backup_error und
+// räumen das Ziel auf — eine reguläre Antwort bedeutet folgend ok =
+// true; das Feld ist die maschinenlesbare Bestätigung.
+message RestoreResponse {
+  // Wiederhergestellte nächste global_seq (aus dem Ziel-log-Manifest,
+  // nach der Probe).
+  uint64 next_global_seq = 1;
+  // Früheste verfügbare global_seq des wiederhergestellten Standes.
+  uint64 earliest_global_seq = 2;
+  // Letzte indizierte Position des wiederhergestellten Standes.
+  uint64 last_indexed_seq = 3;
+  // Recovery-Probe grün (Stand konsistent). false nur in defensiven
+  // Randfällen — der eigentliche Fehlerpfad läuft über den RPC-Status
+  // mit backup_error-Detail.
+  bool ok = 4;
+}
