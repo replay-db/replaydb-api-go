@@ -85,13 +85,16 @@ Backup/Restore, ListStreams).
 
 ## Regenerieren
 
-Der generierte Code ist eingecheckt. Nach Änderungen an `replaydb.proto` im
-Hauptrepo hierher kopieren und neu generieren:
+Die Stubs werden beim Release des Hauptrepos automatisch neu generiert, wenn
+sich `replaydb.proto` geändert hat (Workflow `SDK-Sync` im
+[Hauptrepo](https://github.com/replay-db/replaydb)). Die Generator-Logik liegt
+zentral im Hauptrepo (`scripts/generate-sdks.sh`), nicht in diesem Repo.
+Manuell aus einem Hauptrepo-Checkout:
 
 ```sh
 go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
 go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
-bash scripts/generate.sh
+bash scripts/generate-sdks.sh generate go <pfad-zu-diesem-checkout>
 go mod tidy
 ```
 
