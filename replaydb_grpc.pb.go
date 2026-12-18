@@ -13,8 +13,8 @@
 // - Streams heißen `kategorie-id` (z. B. `user-123`); `$all` adressiert den
 //   globalen Log, `$kategorie` die Kategorie (Präfix-Match).
 // - `global_seq`: dichte Adresse im globalen Log, ab 1, zugewiesen beim
-//   Append, überlebt Retention. EINZIGE Ordnungsquelle — Zeitstempel ordnen
-//   nie.
+//   Append und dauerhaft gültig (strikt append-only). EINZIGE
+//   Ordnungsquelle — Zeitstempel ordnen nie.
 // - `stream_version`: dichte Adresse im Stream, ab 1.
 // - `commit_ts`: Unix-Millis der Server-Uhr, rein informativ.
 
@@ -92,9 +92,8 @@ type ReplayDBClient interface {
 	// Fehler). M1 nur vorwärts (Rückwärts-Scans sind M2-Engine-Arbeit).
 	ReadStream(ctx context.Context, in *ReadStreamRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ReadResult], error)
 	// Vorwärts-Lesen des globalen Logs ab `from_seq` (0 = vom Anfang, sonst
-	// Events mit global_seq >= from_seq), aufsteigend, max Events. Liegt
-	// `from_seq` vor der frühesten verfügbaren Position (Retention), terminiert
-	// der RPC mit OutOfRange + PositionExpiredDetail.
+	// Events mit global_seq >= from_seq), aufsteigend, max Events. Das Log ist
+	// strikt append-only; alle geschriebenen Positionen bleiben lesbar.
 	ReadAll(ctx context.Context, in *ReadAllRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ReadResult], error)
 	// Subscription: Catch-up ab der Startposition, dann nahtlos live im selben
 	// Stream. Die ERSTE Client-Nachricht MUSS SubscribeStart sein; danach
@@ -113,7 +112,8 @@ type ReplayDBClient interface {
 	// Ändert Konfiguration (Filter, Ack-Modus, Group, Delivery) — nur wenn
 	// inaktiv (kein Member verbunden), sonst FailedPrecondition.
 	UpdateSubscription(ctx context.Context, in *UpdateSubscriptionRequest, opts ...grpc.CallOption) (*SubscriptionInfo, error)
-	// Löscht State und optional die Dead-Letter-Queue; nur wenn inaktiv.
+	// Löscht ausschließlich Subscription-State; nur wenn inaktiv. Die
+	// Dead-Letter-Queue bleibt als strikt append-only Stream erhalten.
 	DeleteSubscription(ctx context.Context, in *DeleteSubscriptionRequest, opts ...grpc.CallOption) (*DeleteSubscriptionResponse, error)
 	// Konfiguration, Checkpoint, DLQ-Größe, verbundene Member.
 	GetSubscriptionInfo(ctx context.Context, in *GetSubscriptionInfoRequest, opts ...grpc.CallOption) (*SubscriptionInfo, error)
@@ -176,10 +176,11 @@ type ReplayDBClient interface {
 	// ---- Snapshots (M3, T7.4/T7.8) ----
 	// Client-supplied, opake Bytes (A8 — die DB kennt keine Aggregat-
 	// Schemas); pro Stream genau ein Snapshot (überschreibt). Durable bei
-	// Ack (synchroner Flush, M3.6.3).
+	// Ack: synchroner LSM-Flush + fsync (M3.6.3) — Snapshots sind System-
+	// State in der LSM, nicht Teil des Append-Logs.
 	SetSnapshot(ctx context.Context, in *SetSnapshotRequest, opts ...grpc.CallOption) (*SetSnapshotResponse, error)
-	// Liefert found/version/payload/first_available_version; kein Snapshot
-	// → found = false (kein Fehler).
+	// Liefert found/version/payload; kein Snapshot → found = false (kein
+	// Fehler).
 	GetSnapshot(ctx context.Context, in *GetSnapshotRequest, opts ...grpc.CallOption) (*SnapshotInfo, error)
 	// Entfernt den Snapshot; idempotent (keiner da → deleted = false).
 	DeleteSnapshot(ctx context.Context, in *DeleteSnapshotRequest, opts ...grpc.CallOption) (*DeleteSnapshotResponse, error)
@@ -602,9 +603,8 @@ type ReplayDBServer interface {
 	// Fehler). M1 nur vorwärts (Rückwärts-Scans sind M2-Engine-Arbeit).
 	ReadStream(*ReadStreamRequest, grpc.ServerStreamingServer[ReadResult]) error
 	// Vorwärts-Lesen des globalen Logs ab `from_seq` (0 = vom Anfang, sonst
-	// Events mit global_seq >= from_seq), aufsteigend, max Events. Liegt
-	// `from_seq` vor der frühesten verfügbaren Position (Retention), terminiert
-	// der RPC mit OutOfRange + PositionExpiredDetail.
+	// Events mit global_seq >= from_seq), aufsteigend, max Events. Das Log ist
+	// strikt append-only; alle geschriebenen Positionen bleiben lesbar.
 	ReadAll(*ReadAllRequest, grpc.ServerStreamingServer[ReadResult]) error
 	// Subscription: Catch-up ab der Startposition, dann nahtlos live im selben
 	// Stream. Die ERSTE Client-Nachricht MUSS SubscribeStart sein; danach
@@ -623,7 +623,8 @@ type ReplayDBServer interface {
 	// Ändert Konfiguration (Filter, Ack-Modus, Group, Delivery) — nur wenn
 	// inaktiv (kein Member verbunden), sonst FailedPrecondition.
 	UpdateSubscription(context.Context, *UpdateSubscriptionRequest) (*SubscriptionInfo, error)
-	// Löscht State und optional die Dead-Letter-Queue; nur wenn inaktiv.
+	// Löscht ausschließlich Subscription-State; nur wenn inaktiv. Die
+	// Dead-Letter-Queue bleibt als strikt append-only Stream erhalten.
 	DeleteSubscription(context.Context, *DeleteSubscriptionRequest) (*DeleteSubscriptionResponse, error)
 	// Konfiguration, Checkpoint, DLQ-Größe, verbundene Member.
 	GetSubscriptionInfo(context.Context, *GetSubscriptionInfoRequest) (*SubscriptionInfo, error)
@@ -686,10 +687,11 @@ type ReplayDBServer interface {
 	// ---- Snapshots (M3, T7.4/T7.8) ----
 	// Client-supplied, opake Bytes (A8 — die DB kennt keine Aggregat-
 	// Schemas); pro Stream genau ein Snapshot (überschreibt). Durable bei
-	// Ack (synchroner Flush, M3.6.3).
+	// Ack: synchroner LSM-Flush + fsync (M3.6.3) — Snapshots sind System-
+	// State in der LSM, nicht Teil des Append-Logs.
 	SetSnapshot(context.Context, *SetSnapshotRequest) (*SetSnapshotResponse, error)
-	// Liefert found/version/payload/first_available_version; kein Snapshot
-	// → found = false (kein Fehler).
+	// Liefert found/version/payload; kein Snapshot → found = false (kein
+	// Fehler).
 	GetSnapshot(context.Context, *GetSnapshotRequest) (*SnapshotInfo, error)
 	// Entfernt den Snapshot; idempotent (keiner da → deleted = false).
 	DeleteSnapshot(context.Context, *DeleteSnapshotRequest) (*DeleteSnapshotResponse, error)

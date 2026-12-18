@@ -13,8 +13,8 @@
 // - Streams heißen `kategorie-id` (z. B. `user-123`); `$all` adressiert den
 //   globalen Log, `$kategorie` die Kategorie (Präfix-Match).
 // - `global_seq`: dichte Adresse im globalen Log, ab 1, zugewiesen beim
-//   Append, überlebt Retention. EINZIGE Ordnungsquelle — Zeitstempel ordnen
-//   nie.
+//   Append und dauerhaft gültig (strikt append-only). EINZIGE
+//   Ordnungsquelle — Zeitstempel ordnen nie.
 // - `stream_version`: dichte Adresse im Stream, ab 1.
 // - `commit_ts`: Unix-Millis der Server-Uhr, rein informativ.
 
@@ -40,9 +40,8 @@ service ReplayDB {
   rpc ReadStream(ReadStreamRequest) returns (stream ReadResult);
 
   // Vorwärts-Lesen des globalen Logs ab `from_seq` (0 = vom Anfang, sonst
-  // Events mit global_seq >= from_seq), aufsteigend, max Events. Liegt
-  // `from_seq` vor der frühesten verfügbaren Position (Retention), terminiert
-  // der RPC mit OutOfRange + PositionExpiredDetail.
+  // Events mit global_seq >= from_seq), aufsteigend, max Events. Das Log ist
+  // strikt append-only; alle geschriebenen Positionen bleiben lesbar.
   rpc ReadAll(ReadAllRequest) returns (stream ReadResult);
 
   // Subscription: Catch-up ab der Startposition, dann nahtlos live im selben
@@ -65,7 +64,8 @@ service ReplayDB {
   // Ändert Konfiguration (Filter, Ack-Modus, Group, Delivery) — nur wenn
   // inaktiv (kein Member verbunden), sonst FailedPrecondition.
   rpc UpdateSubscription(UpdateSubscriptionRequest) returns (SubscriptionInfo);
-  // Löscht State und optional die Dead-Letter-Queue; nur wenn inaktiv.
+  // Löscht ausschließlich Subscription-State; nur wenn inaktiv. Die
+  // Dead-Letter-Queue bleibt als strikt append-only Stream erhalten.
   rpc DeleteSubscription(DeleteSubscriptionRequest) returns (DeleteSubscriptionResponse);
   // Konfiguration, Checkpoint, DLQ-Größe, verbundene Member.
   rpc GetSubscriptionInfo(GetSubscriptionInfoRequest) returns (SubscriptionInfo);
@@ -131,10 +131,11 @@ service ReplayDB {
   // ---- Snapshots (M3, T7.4/T7.8) ----
   // Client-supplied, opake Bytes (A8 — die DB kennt keine Aggregat-
   // Schemas); pro Stream genau ein Snapshot (überschreibt). Durable bei
-  // Ack (synchroner Flush, M3.6.3).
+  // Ack: synchroner LSM-Flush + fsync (M3.6.3) — Snapshots sind System-
+  // State in der LSM, nicht Teil des Append-Logs.
   rpc SetSnapshot(SetSnapshotRequest) returns (SetSnapshotResponse);
-  // Liefert found/version/payload/first_available_version; kein Snapshot
-  // → found = false (kein Fehler).
+  // Liefert found/version/payload; kein Snapshot → found = false (kein
+  // Fehler).
   rpc GetSnapshot(GetSnapshotRequest) returns (SnapshotInfo);
   // Entfernt den Snapshot; idempotent (keiner da → deleted = false).
   rpc DeleteSnapshot(DeleteSnapshotRequest) returns (DeleteSnapshotResponse);
@@ -235,7 +236,9 @@ message RecordedEvent {
   bytes payload = 8;
 }
 
-// Antwort auf Append: der Batch wurde committet.
+// Antwort auf Append: der Batch wurde committet — die Daten sind gefsync't,
+// das Log-Manifest (v2) auf den neuen Stand gezogen (Commit-Grenze) und
+// erst danach wird geackt.
 message AppendResponse {
   // Alle Events des Batches in global_seq-Ordnung.
   repeated RecordedEvent events = 1;
@@ -279,7 +282,7 @@ enum ReadDirection {
   // ReadAll die Seqs <= from_seq absteigend. from = 0 heißt hier „ab Head“
   // (letzte Version bzw. last_global_seq). Paging rückwärts: nächste Seite
   // mit from = kleinste gelieferte Position − 1; Ende bei leerer Seite
-  // bzw. kleinster vorhandener Position (Retention/Truncation beachten).
+  // bzw. beim Erreichen der Position 1 (strikt append-only, ohne Lücken).
   BACKWARDS = 1;
 }
 
@@ -524,8 +527,7 @@ message CheckpointConfirmed {
 message Terminated {
   // Menschenlesbare Kurzbeschreibung.
   string reason = 1;
-  // Maschinell auswertbarer Grund, z. B. PositionExpired: Checkpoint vor
-  // frühester verfügbarer Position (Retention) — keine stillen Datenlücken.
+  // Maschinell auswertbarer Grund als ErrorDetail.
   ErrorDetail detail = 2;
 }
 
@@ -556,14 +558,6 @@ message WrongExpectedVersionDetail {
   // Tatsächliche Stream-Version zum Prüfzeitpunkt (0, wenn der Stream nicht
   // existiert).
   uint64 actual_version = 5;
-}
-
-// Rich-Error-Detail zu POSITION_EXPIRED (Statuscode OutOfRange): die
-// angefragte Position liegt vor der frühesten verfügbaren Position —
-// Retention hat den Log-Kopf abgeschnitten.
-message PositionExpiredDetail {
-  // Früheste noch verfügbare global_seq.
-  uint64 earliest_available = 1;
 }
 
 // Rich-Error-Detail zu UNIQUE_VIOLATION (Statuscode AlreadyExists,
@@ -634,12 +628,13 @@ message BackupErrorDetail {
 message ErrorDetail {
   oneof detail {
     WrongExpectedVersionDetail wrong_expected_version = 1;
-    PositionExpiredDetail position_expired = 2;
     UniqueViolationDetail unique_violation = 3;
     ProjectionStatusDetail projection_status = 4;
     AuthErrorDetail auth_error = 5;
     BackupErrorDetail backup_error = 6;
   }
+  reserved 2;
+  reserved "position_expired";
 }
 
 message GetStreamInfoRequest {
@@ -648,29 +643,22 @@ message GetStreamInfoRequest {
 }
 
 // Per-Stream-Metadaten (Persistenz via LSM-Familie `meta-`, DESIGN.md 7.4).
-// Ungesetzte optionale Felder (proto3-Feldpräsenz) = keine Vorgabe; der
-// Server löst gegen die globalen Defaults auf.
+// Streams sind strikt append-only; Metadaten steuern ausschließlich
+// Durability, CloudEvents-Validierung und Unique-Constraints.
 message StreamMetadata {
-  // Durability-Level des Streams (DESIGN.md 3); ALWAYS (=0) ist der
-  // proto3-Default.
+  reserved 2;
+  reserved "fsync_periodic_ms";
+  reserved 4 to 6;
+  reserved "max_count", "max_age_ms", "truncate_before";
+  // Durability-Level des Streams (DESIGN.md 3): zwingend ALWAYS — der
+  // Server fsync't die Daten vor JEDEM Manifest-Update und vor dem Ack;
+  // das Log-Manifest (Format v2) ist die Commit-Grenze. ALWAYS (=0) ist
+  // der proto3-Default; Legacy-Werte (1/2, siehe Reservierungen am
+  // FsyncLevel) lehnt die serverseitige Konversion mit InvalidArgument ab.
   FsyncLevel fsync = 1;
-  // Nur für fsync = PERIODIC: fsync-Intervall in Millisekunden; niemals
-  // Teile eines Batches.
-  uint64 fsync_periodic_ms = 2;
   // Strikte CloudEvents-Validierung: Append fails, wenn `id`, `source`,
   // `specversion` oder `type` fehlen (DESIGN.md 6.4).
   bool ce_strict = 3;
-  // Retention: max. Anzahl Events pro Stream (Wirken ab M2, Format ab jetzt).
-  optional uint64 max_count = 4;
-  // Retention: max. Alter der Events in Millisekunden.
-  optional uint64 max_age_ms = 5;
-  // Truncation-Wasserzeichen (T6.9): alle stream_versionen < truncate_before
-  // gelten als trunciert — Reads clampen auf die früheste verfügbare
-  // Version (leer, wenn alles trunciert). Ungesetzt/0 = keine Truncation.
-  // Versionen werden nie neu vergeben: Head-Map und Expected-Version sind
-  // unberührt. max_count/max_age materialisiert der Scavenging-Lauf (T6.10)
-  // hierher.
-  optional uint64 truncate_before = 6;
   // Unique-Constraints (M3.6.2, A2/A7): Metadaten-Keys, deren Werte ein
   // Stream exklusiv claimt (Claims-Modell). Leer = keine Constraints.
   // Der Claim entsteht im Append-Lock ohne WASM aus dem Metadaten-Wert;
@@ -682,20 +670,22 @@ message StreamMetadata {
   repeated string unique_fields = 7;
 }
 
-// Durability-Level (DESIGN.md 3): globaler Default, per Stream über Metadaten
-// übersteuerbar.
+// Durability-Level (DESIGN.md 3): seit Log-Manifest v2 gibt es NUR noch
+// ALWAYS — der Server fsync't vor jedem Manifest-Update und vor dem Ack,
+// das Manifest ist die Commit-Grenze. Die früheren Levels PERIODIC/NEVER
+// sind entfernt; Nummern und Namen bleiben reserviert, damit alte Clients
+// sauber ablehnbar bleiben (serverseitige Konversion → InvalidArgument).
 enum FsyncLevel {
-  // fsync vor Ack — acked = durable.
+  // fsync vor Manifest-Update und Ack — acked = committet.
   ALWAYS = 0;
-  // fsync alle fsync_periodic_ms Millisekunden.
-  PERIODIC = 1;
-  // Nur OS-Page-Cache: überlebt Prozess-Crash (`kill -9`), nicht
-  // Kernel-Panik/Stromausfall.
-  NEVER = 2;
+  reserved 1 to 2;
+  reserved "PERIODIC", "NEVER";
 }
 
 // Info über einen Stream.
 message StreamInfo {
+  reserved 6;
+  reserved "first_available_version";
   // Stream-Name.
   string stream = 1;
   // false = Stream existiert (noch) nicht — kein Fehlerfall.
@@ -706,10 +696,6 @@ message StreamInfo {
   uint64 last_global_seq = 4;
   // Aktuelle Metadaten des Streams.
   StreamMetadata metadata = 5;
-  // Früheste VERFÜGBARE Version (T6.9): 0 = Stream existiert nicht; sonst
-  // die früheste nicht-truncierte Version (mind. 1; kann > last_version
-  // sein, wenn alles trunciert ist — dann liefern Reads leer).
-  uint64 first_available_version = 6;
 }
 
 message SetStreamMetadataRequest {
@@ -756,18 +742,17 @@ message UpdateSubscriptionRequest {
 }
 
 message DeleteSubscriptionRequest {
+  reserved 2;
+  reserved "delete_dlq";
   string name = 1;
-  // true: die Dead-Letter-Queue ($dead-<name>) ebenfalls löschen
-  // (per Truncation-Wasserzeichen, T6.9 — physikalisch räumt Scavenging).
-  bool delete_dlq = 2;
 }
 
 message DeleteSubscriptionResponse {
+  reserved 2;
+  reserved "dlq_deleted";
   // Subscription-State gelöscht (false, wenn es sie nicht gab — kein
-  // Fehler, idempotent).
+  // Fehler, idempotent). DLQ-Streams bleiben unverändert append-only.
   bool deleted = 1;
-  // true, wenn delete_dlq gesetzt war und eine DLQ existierte.
-  bool dlq_deleted = 2;
 }
 
 message GetSubscriptionInfoRequest {
@@ -837,10 +822,8 @@ enum ProjectionStatus {
   // erlaubt.
   STOPPED = 1;
   // Fehlgeschlagen: der letzte Schritt endete mit Handler-Fehler, Trap
-  // oder Limit-Verstoß (Fehlertext in ProjectionInfo.error), oder die
-  // Start-/Checkpoint-Position liegt unter der frühesten verfügbaren
-  // Position (Retention → PositionExpiredDetail). Kein Auto-Retry in v1:
-  // StartProjection resumt ab Checkpoint, ResetProjection baut neu.
+  // oder Limit-Verstoß (Fehlertext in ProjectionInfo.error). Kein Auto-Retry
+  // in v1: StartProjection resumt ab Checkpoint, ResetProjection baut neu.
   FAILED = 2;
 }
 
@@ -884,10 +867,9 @@ message CreateProjectionRequest {
   // None/leer = keine Filterung. Der Checkpoint rückt auch über
   // gefilterte Events (M1-Regel).
   SubscriptionFilter filter = 3;
-  // Startposition: 0 = ab earliest_global_seq; sonst Catch-up ab
-  // global_seq >= start_seq. Liegt die Startposition unter der frühesten
-  // verfügbaren Position (Retention) → FAILED mit PositionExpiredDetail
-  // (M3.6.6).
+  // Startposition: 0 = ab Position 1; sonst Catch-up ab
+  // global_seq >= start_seq. Das strikt append-only Log bleibt ab Position 1
+  // vollständig lesbar.
   uint64 start_seq = 4;
   // Ausführungs-Limits; None/Felder 0 = Server-Defaults.
   ProjectionLimits limits = 5;
@@ -939,9 +921,7 @@ message ResetProjectionRequest {
   // Ziel-Projektion (unbekannt → NotFound).
   string name = 1;
   // Neuer Checkpoint (auch frühere Position): alle Events <= to_seq
-  // gelten als angewendet. 0 = voller Rebuild (Resume ab Position 1 —
-  // liegt diese unter der frühesten verfügbaren Position → FAILED mit
-  // PositionExpiredDetail).
+  // gelten als angewendet. 0 = voller Rebuild ab Position 1.
   uint64 to_seq = 2;
 }
 
@@ -1066,8 +1046,9 @@ message WaitForProjectionResponse {
 
 // Setzt den einzigen Snapshot eines Streams (überschreibt einen
 // bestehenden). Client-supplied, opake Bytes (A8) — die DB kennt keine
-// Aggregat-Schemas. DURABLE bei Ack: synchroner Flush + fsync (M3.6.3,
-// bewusst anders als Subscription-Checkpoints).
+// Aggregat-Schemas. DURABLE bei Ack: synchroner LSM-Flush + fsync
+// (M3.6.3, bewusst anders als Subscription-Checkpoints) — Snapshots
+// sind System-State in der LSM und laufen nicht über das Log-Manifest.
 message SetSnapshotRequest {
   // Ziel-Stream (unbekannt → NotFound).
   string stream = 1;
@@ -1095,9 +1076,10 @@ message GetSnapshotRequest {
 
 // Snapshot eines Streams; found = false, wenn keiner existiert (kein
 // Fehler). Basis des SDK-Replay-Helfers: Snapshot laden + ReadStream ab
-// version + 1; Lücke erkannt (first_available_version > version + 1) →
-// Snapshot unbrauchbar → Replay von vorn (M3.6.3).
+// version + 1. Streams sind strikt append-only und bleiben lückenlos lesbar.
 message SnapshotInfo {
+  reserved 5;
+  reserved "first_available_version";
   // Stream-Name.
   string stream = 1;
   // false = kein Snapshot vorhanden.
@@ -1106,10 +1088,6 @@ message SnapshotInfo {
   uint64 version = 3;
   // Opake Snapshot-Bytes (leer, wenn found = false).
   bytes payload = 4;
-  // Früheste VERFÜGBARE stream_version (Truncation/Retention, T6.9 —
-  // gleiche Semantik wie StreamInfo.first_available_version; 0 = Stream
-  // existiert nicht).
-  uint64 first_available_version = 5;
 }
 
 message DeleteSnapshotRequest {
@@ -1135,10 +1113,10 @@ message ServerStatsRequest {
 // auf die Metrik-Namen aus M4.5.3; dieser RPC ist die punktuelle,
 // rollengebundene Abfrage derselben Zahlen.
 message ServerStatsResponse {
+  reserved 2;
+  reserved "earliest_global_seq";
   // Letzte global_seq des Logs (0 = leer).
   uint64 last_global_seq = 1;
-  // Früheste VERFÜGBARE global_seq (Retention/Scavenging, T6.8/T6.10).
-  uint64 earliest_global_seq = 2;
   // Index-High-Water: letzte vom Indexer verarbeitete Position
   // (LSM-MANIFEST, T3.3).
   uint64 index_high_water = 3;
@@ -1219,7 +1197,9 @@ message BackupMessage {
 // übernommen; zu diesem Stand ist alles kopierte immutable. Die Felder
 // sind zugleich die Restore-Verifikationsbasis (M4.5.2).
 message BackupHeader {
-  // Format-Version des Backup-Stroms; aktuell 1. Erweiterungspunkt für
+  reserved 4;
+  reserved "earliest_global_seq";
+  // Format-Version des Backup-Stroms; aktuell 3. Erweiterungspunkt für
   // inkrementelle Backups/Kompression (M4.8) — Restore lehnt fremde
   // Versionen ab (backup_error).
   uint32 format_version = 1;
@@ -1228,9 +1208,6 @@ message BackupHeader {
   string engine_version = 2;
   // Nächste global_seq des fixierten Standes (log-Manifest).
   uint64 next_global_seq = 3;
-  // Früheste VERFÜGBARE global_seq des Standes (Retention-Lage im
-  // Moment der Grenzfixierung).
-  uint64 earliest_global_seq = 4;
   // Letzte indizierte Position des Standes (LSM-MANIFEST).
   uint64 last_indexed_seq = 5;
   // Dateifest des Standes: alles, was der Restore schreibt — Pfade
@@ -1296,11 +1273,11 @@ message RestoreStart {
 // räumen das Ziel auf — eine reguläre Antwort bedeutet folgend ok =
 // true; das Feld ist die maschinenlesbare Bestätigung.
 message RestoreResponse {
+  reserved 2;
+  reserved "earliest_global_seq";
   // Wiederhergestellte nächste global_seq (aus dem Ziel-log-Manifest,
   // nach der Probe).
   uint64 next_global_seq = 1;
-  // Früheste verfügbare global_seq des wiederhergestellten Standes.
-  uint64 earliest_global_seq = 2;
   // Letzte indizierte Position des wiederhergestellten Standes.
   uint64 last_indexed_seq = 3;
   // Recovery-Probe grün (Stand konsistent). false nur in defensiven

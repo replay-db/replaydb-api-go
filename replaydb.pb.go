@@ -13,8 +13,8 @@
 // - Streams heißen `kategorie-id` (z. B. `user-123`); `$all` adressiert den
 //   globalen Log, `$kategorie` die Kategorie (Präfix-Match).
 // - `global_seq`: dichte Adresse im globalen Log, ab 1, zugewiesen beim
-//   Append, überlebt Retention. EINZIGE Ordnungsquelle — Zeitstempel ordnen
-//   nie.
+//   Append und dauerhaft gültig (strikt append-only). EINZIGE
+//   Ordnungsquelle — Zeitstempel ordnen nie.
 // - `stream_version`: dichte Adresse im Stream, ab 1.
 // - `commit_ts`: Unix-Millis der Server-Uhr, rein informativ.
 
@@ -105,7 +105,7 @@ const (
 	// ReadAll die Seqs <= from_seq absteigend. from = 0 heißt hier „ab Head“
 	// (letzte Version bzw. last_global_seq). Paging rückwärts: nächste Seite
 	// mit from = kleinste gelieferte Position − 1; Ende bei leerer Seite
-	// bzw. kleinster vorhandener Position (Retention/Truncation beachten).
+	// bzw. beim Erreichen der Position 1 (strikt append-only, ohne Lücken).
 	ReadDirection_BACKWARDS ReadDirection = 1
 )
 
@@ -357,31 +357,25 @@ func (DeliveryMode) EnumDescriptor() ([]byte, []int) {
 	return file_replaydb_proto_rawDescGZIP(), []int{5}
 }
 
-// Durability-Level (DESIGN.md 3): globaler Default, per Stream über Metadaten
-// übersteuerbar.
+// Durability-Level (DESIGN.md 3): seit Log-Manifest v2 gibt es NUR noch
+// ALWAYS — der Server fsync't vor jedem Manifest-Update und vor dem Ack,
+// das Manifest ist die Commit-Grenze. Die früheren Levels PERIODIC/NEVER
+// sind entfernt; Nummern und Namen bleiben reserviert, damit alte Clients
+// sauber ablehnbar bleiben (serverseitige Konversion → InvalidArgument).
 type FsyncLevel int32
 
 const (
-	// fsync vor Ack — acked = durable.
+	// fsync vor Manifest-Update und Ack — acked = committet.
 	FsyncLevel_ALWAYS FsyncLevel = 0
-	// fsync alle fsync_periodic_ms Millisekunden.
-	FsyncLevel_PERIODIC FsyncLevel = 1
-	// Nur OS-Page-Cache: überlebt Prozess-Crash (`kill -9`), nicht
-	// Kernel-Panik/Stromausfall.
-	FsyncLevel_NEVER FsyncLevel = 2
 )
 
 // Enum value maps for FsyncLevel.
 var (
 	FsyncLevel_name = map[int32]string{
 		0: "ALWAYS",
-		1: "PERIODIC",
-		2: "NEVER",
 	}
 	FsyncLevel_value = map[string]int32{
-		"ALWAYS":   0,
-		"PERIODIC": 1,
-		"NEVER":    2,
+		"ALWAYS": 0,
 	}
 )
 
@@ -424,10 +418,8 @@ const (
 	// erlaubt.
 	ProjectionStatus_STOPPED ProjectionStatus = 1
 	// Fehlgeschlagen: der letzte Schritt endete mit Handler-Fehler, Trap
-	// oder Limit-Verstoß (Fehlertext in ProjectionInfo.error), oder die
-	// Start-/Checkpoint-Position liegt unter der frühesten verfügbaren
-	// Position (Retention → PositionExpiredDetail). Kein Auto-Retry in v1:
-	// StartProjection resumt ab Checkpoint, ResetProjection baut neu.
+	// oder Limit-Verstoß (Fehlertext in ProjectionInfo.error). Kein Auto-Retry
+	// in v1: StartProjection resumt ab Checkpoint, ResetProjection baut neu.
 	ProjectionStatus_FAILED ProjectionStatus = 2
 )
 
@@ -775,7 +767,9 @@ func (x *RecordedEvent) GetPayload() []byte {
 	return nil
 }
 
-// Antwort auf Append: der Batch wurde committet.
+// Antwort auf Append: der Batch wurde committet — die Daten sind gefsync't,
+// das Log-Manifest (v2) auf den neuen Stand gezogen (Commit-Grenze) und
+// erst danach wird geackt.
 type AppendResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Alle Events des Batches in global_seq-Ordnung.
@@ -2029,8 +2023,7 @@ type Terminated struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Menschenlesbare Kurzbeschreibung.
 	Reason string `protobuf:"bytes,1,opt,name=reason,proto3" json:"reason,omitempty"`
-	// Maschinell auswertbarer Grund, z. B. PositionExpired: Checkpoint vor
-	// frühester verfügbarer Position (Retention) — keine stillen Datenlücken.
+	// Maschinell auswertbarer Grund als ErrorDetail.
 	Detail        *ErrorDetail `protobuf:"bytes,2,opt,name=detail,proto3" json:"detail,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2297,54 +2290,6 @@ func (x *WrongExpectedVersionDetail) GetActualVersion() uint64 {
 	return 0
 }
 
-// Rich-Error-Detail zu POSITION_EXPIRED (Statuscode OutOfRange): die
-// angefragte Position liegt vor der frühesten verfügbaren Position —
-// Retention hat den Log-Kopf abgeschnitten.
-type PositionExpiredDetail struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Früheste noch verfügbare global_seq.
-	EarliestAvailable uint64 `protobuf:"varint,1,opt,name=earliest_available,json=earliestAvailable,proto3" json:"earliest_available,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
-}
-
-func (x *PositionExpiredDetail) Reset() {
-	*x = PositionExpiredDetail{}
-	mi := &file_replaydb_proto_msgTypes[23]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *PositionExpiredDetail) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*PositionExpiredDetail) ProtoMessage() {}
-
-func (x *PositionExpiredDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[23]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use PositionExpiredDetail.ProtoReflect.Descriptor instead.
-func (*PositionExpiredDetail) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{23}
-}
-
-func (x *PositionExpiredDetail) GetEarliestAvailable() uint64 {
-	if x != nil {
-		return x.EarliestAvailable
-	}
-	return 0
-}
-
 // Rich-Error-Detail zu UNIQUE_VIOLATION (Statuscode AlreadyExists,
 // M3.6.2): ein Event des Batches wollte den Claim (field, value) setzen,
 // den bereits ein ANDERER Stream hält — der GANZE Batch fällt (alles-
@@ -2369,7 +2314,7 @@ type UniqueViolationDetail struct {
 
 func (x *UniqueViolationDetail) Reset() {
 	*x = UniqueViolationDetail{}
-	mi := &file_replaydb_proto_msgTypes[24]
+	mi := &file_replaydb_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2381,7 +2326,7 @@ func (x *UniqueViolationDetail) String() string {
 func (*UniqueViolationDetail) ProtoMessage() {}
 
 func (x *UniqueViolationDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[24]
+	mi := &file_replaydb_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2394,7 +2339,7 @@ func (x *UniqueViolationDetail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UniqueViolationDetail.ProtoReflect.Descriptor instead.
 func (*UniqueViolationDetail) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{24}
+	return file_replaydb_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *UniqueViolationDetail) GetField() string {
@@ -2447,7 +2392,7 @@ type ProjectionStatusDetail struct {
 
 func (x *ProjectionStatusDetail) Reset() {
 	*x = ProjectionStatusDetail{}
-	mi := &file_replaydb_proto_msgTypes[25]
+	mi := &file_replaydb_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2459,7 +2404,7 @@ func (x *ProjectionStatusDetail) String() string {
 func (*ProjectionStatusDetail) ProtoMessage() {}
 
 func (x *ProjectionStatusDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[25]
+	mi := &file_replaydb_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2472,7 +2417,7 @@ func (x *ProjectionStatusDetail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProjectionStatusDetail.ProtoReflect.Descriptor instead.
 func (*ProjectionStatusDetail) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{25}
+	return file_replaydb_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *ProjectionStatusDetail) GetName() string {
@@ -2518,7 +2463,7 @@ type AuthErrorDetail struct {
 
 func (x *AuthErrorDetail) Reset() {
 	*x = AuthErrorDetail{}
-	mi := &file_replaydb_proto_msgTypes[26]
+	mi := &file_replaydb_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2530,7 +2475,7 @@ func (x *AuthErrorDetail) String() string {
 func (*AuthErrorDetail) ProtoMessage() {}
 
 func (x *AuthErrorDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[26]
+	mi := &file_replaydb_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2543,7 +2488,7 @@ func (x *AuthErrorDetail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuthErrorDetail.ProtoReflect.Descriptor instead.
 func (*AuthErrorDetail) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{26}
+	return file_replaydb_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *AuthErrorDetail) GetReason() string {
@@ -2573,7 +2518,7 @@ type BackupErrorDetail struct {
 
 func (x *BackupErrorDetail) Reset() {
 	*x = BackupErrorDetail{}
-	mi := &file_replaydb_proto_msgTypes[27]
+	mi := &file_replaydb_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2585,7 +2530,7 @@ func (x *BackupErrorDetail) String() string {
 func (*BackupErrorDetail) ProtoMessage() {}
 
 func (x *BackupErrorDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[27]
+	mi := &file_replaydb_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2598,7 +2543,7 @@ func (x *BackupErrorDetail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupErrorDetail.ProtoReflect.Descriptor instead.
 func (*BackupErrorDetail) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{27}
+	return file_replaydb_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *BackupErrorDetail) GetReason() string {
@@ -2617,7 +2562,6 @@ type ErrorDetail struct {
 	// Types that are valid to be assigned to Detail:
 	//
 	//	*ErrorDetail_WrongExpectedVersion
-	//	*ErrorDetail_PositionExpired
 	//	*ErrorDetail_UniqueViolation
 	//	*ErrorDetail_ProjectionStatus
 	//	*ErrorDetail_AuthError
@@ -2629,7 +2573,7 @@ type ErrorDetail struct {
 
 func (x *ErrorDetail) Reset() {
 	*x = ErrorDetail{}
-	mi := &file_replaydb_proto_msgTypes[28]
+	mi := &file_replaydb_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2641,7 +2585,7 @@ func (x *ErrorDetail) String() string {
 func (*ErrorDetail) ProtoMessage() {}
 
 func (x *ErrorDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[28]
+	mi := &file_replaydb_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2654,7 +2598,7 @@ func (x *ErrorDetail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ErrorDetail.ProtoReflect.Descriptor instead.
 func (*ErrorDetail) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{28}
+	return file_replaydb_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ErrorDetail) GetDetail() isErrorDetail_Detail {
@@ -2668,15 +2612,6 @@ func (x *ErrorDetail) GetWrongExpectedVersion() *WrongExpectedVersionDetail {
 	if x != nil {
 		if x, ok := x.Detail.(*ErrorDetail_WrongExpectedVersion); ok {
 			return x.WrongExpectedVersion
-		}
-	}
-	return nil
-}
-
-func (x *ErrorDetail) GetPositionExpired() *PositionExpiredDetail {
-	if x != nil {
-		if x, ok := x.Detail.(*ErrorDetail_PositionExpired); ok {
-			return x.PositionExpired
 		}
 	}
 	return nil
@@ -2726,10 +2661,6 @@ type ErrorDetail_WrongExpectedVersion struct {
 	WrongExpectedVersion *WrongExpectedVersionDetail `protobuf:"bytes,1,opt,name=wrong_expected_version,json=wrongExpectedVersion,proto3,oneof"`
 }
 
-type ErrorDetail_PositionExpired struct {
-	PositionExpired *PositionExpiredDetail `protobuf:"bytes,2,opt,name=position_expired,json=positionExpired,proto3,oneof"`
-}
-
 type ErrorDetail_UniqueViolation struct {
 	UniqueViolation *UniqueViolationDetail `protobuf:"bytes,3,opt,name=unique_violation,json=uniqueViolation,proto3,oneof"`
 }
@@ -2747,8 +2678,6 @@ type ErrorDetail_BackupError struct {
 }
 
 func (*ErrorDetail_WrongExpectedVersion) isErrorDetail_Detail() {}
-
-func (*ErrorDetail_PositionExpired) isErrorDetail_Detail() {}
 
 func (*ErrorDetail_UniqueViolation) isErrorDetail_Detail() {}
 
@@ -2768,7 +2697,7 @@ type GetStreamInfoRequest struct {
 
 func (x *GetStreamInfoRequest) Reset() {
 	*x = GetStreamInfoRequest{}
-	mi := &file_replaydb_proto_msgTypes[29]
+	mi := &file_replaydb_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2780,7 +2709,7 @@ func (x *GetStreamInfoRequest) String() string {
 func (*GetStreamInfoRequest) ProtoMessage() {}
 
 func (x *GetStreamInfoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[29]
+	mi := &file_replaydb_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2793,7 +2722,7 @@ func (x *GetStreamInfoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetStreamInfoRequest.ProtoReflect.Descriptor instead.
 func (*GetStreamInfoRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{29}
+	return file_replaydb_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *GetStreamInfoRequest) GetStream() string {
@@ -2804,30 +2733,19 @@ func (x *GetStreamInfoRequest) GetStream() string {
 }
 
 // Per-Stream-Metadaten (Persistenz via LSM-Familie `meta-`, DESIGN.md 7.4).
-// Ungesetzte optionale Felder (proto3-Feldpräsenz) = keine Vorgabe; der
-// Server löst gegen die globalen Defaults auf.
+// Streams sind strikt append-only; Metadaten steuern ausschließlich
+// Durability, CloudEvents-Validierung und Unique-Constraints.
 type StreamMetadata struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Durability-Level des Streams (DESIGN.md 3); ALWAYS (=0) ist der
-	// proto3-Default.
+	// Durability-Level des Streams (DESIGN.md 3): zwingend ALWAYS — der
+	// Server fsync't die Daten vor JEDEM Manifest-Update und vor dem Ack;
+	// das Log-Manifest (Format v2) ist die Commit-Grenze. ALWAYS (=0) ist
+	// der proto3-Default; Legacy-Werte (1/2, siehe Reservierungen am
+	// FsyncLevel) lehnt die serverseitige Konversion mit InvalidArgument ab.
 	Fsync FsyncLevel `protobuf:"varint,1,opt,name=fsync,proto3,enum=replaydb.FsyncLevel" json:"fsync,omitempty"`
-	// Nur für fsync = PERIODIC: fsync-Intervall in Millisekunden; niemals
-	// Teile eines Batches.
-	FsyncPeriodicMs uint64 `protobuf:"varint,2,opt,name=fsync_periodic_ms,json=fsyncPeriodicMs,proto3" json:"fsync_periodic_ms,omitempty"`
 	// Strikte CloudEvents-Validierung: Append fails, wenn `id`, `source`,
 	// `specversion` oder `type` fehlen (DESIGN.md 6.4).
 	CeStrict bool `protobuf:"varint,3,opt,name=ce_strict,json=ceStrict,proto3" json:"ce_strict,omitempty"`
-	// Retention: max. Anzahl Events pro Stream (Wirken ab M2, Format ab jetzt).
-	MaxCount *uint64 `protobuf:"varint,4,opt,name=max_count,json=maxCount,proto3,oneof" json:"max_count,omitempty"`
-	// Retention: max. Alter der Events in Millisekunden.
-	MaxAgeMs *uint64 `protobuf:"varint,5,opt,name=max_age_ms,json=maxAgeMs,proto3,oneof" json:"max_age_ms,omitempty"`
-	// Truncation-Wasserzeichen (T6.9): alle stream_versionen < truncate_before
-	// gelten als trunciert — Reads clampen auf die früheste verfügbare
-	// Version (leer, wenn alles trunciert). Ungesetzt/0 = keine Truncation.
-	// Versionen werden nie neu vergeben: Head-Map und Expected-Version sind
-	// unberührt. max_count/max_age materialisiert der Scavenging-Lauf (T6.10)
-	// hierher.
-	TruncateBefore *uint64 `protobuf:"varint,6,opt,name=truncate_before,json=truncateBefore,proto3,oneof" json:"truncate_before,omitempty"`
 	// Unique-Constraints (M3.6.2, A2/A7): Metadaten-Keys, deren Werte ein
 	// Stream exklusiv claimt (Claims-Modell). Leer = keine Constraints.
 	// Der Claim entsteht im Append-Lock ohne WASM aus dem Metadaten-Wert;
@@ -2843,7 +2761,7 @@ type StreamMetadata struct {
 
 func (x *StreamMetadata) Reset() {
 	*x = StreamMetadata{}
-	mi := &file_replaydb_proto_msgTypes[30]
+	mi := &file_replaydb_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2855,7 +2773,7 @@ func (x *StreamMetadata) String() string {
 func (*StreamMetadata) ProtoMessage() {}
 
 func (x *StreamMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[30]
+	mi := &file_replaydb_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2868,7 +2786,7 @@ func (x *StreamMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamMetadata.ProtoReflect.Descriptor instead.
 func (*StreamMetadata) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{30}
+	return file_replaydb_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *StreamMetadata) GetFsync() FsyncLevel {
@@ -2878,39 +2796,11 @@ func (x *StreamMetadata) GetFsync() FsyncLevel {
 	return FsyncLevel_ALWAYS
 }
 
-func (x *StreamMetadata) GetFsyncPeriodicMs() uint64 {
-	if x != nil {
-		return x.FsyncPeriodicMs
-	}
-	return 0
-}
-
 func (x *StreamMetadata) GetCeStrict() bool {
 	if x != nil {
 		return x.CeStrict
 	}
 	return false
-}
-
-func (x *StreamMetadata) GetMaxCount() uint64 {
-	if x != nil && x.MaxCount != nil {
-		return *x.MaxCount
-	}
-	return 0
-}
-
-func (x *StreamMetadata) GetMaxAgeMs() uint64 {
-	if x != nil && x.MaxAgeMs != nil {
-		return *x.MaxAgeMs
-	}
-	return 0
-}
-
-func (x *StreamMetadata) GetTruncateBefore() uint64 {
-	if x != nil && x.TruncateBefore != nil {
-		return *x.TruncateBefore
-	}
-	return 0
 }
 
 func (x *StreamMetadata) GetUniqueFields() []string {
@@ -2932,18 +2822,14 @@ type StreamInfo struct {
 	// Letzte globale Sequenz im Stream (0, wenn nicht existent).
 	LastGlobalSeq uint64 `protobuf:"varint,4,opt,name=last_global_seq,json=lastGlobalSeq,proto3" json:"last_global_seq,omitempty"`
 	// Aktuelle Metadaten des Streams.
-	Metadata *StreamMetadata `protobuf:"bytes,5,opt,name=metadata,proto3" json:"metadata,omitempty"`
-	// Früheste VERFÜGBARE Version (T6.9): 0 = Stream existiert nicht; sonst
-	// die früheste nicht-truncierte Version (mind. 1; kann > last_version
-	// sein, wenn alles trunciert ist — dann liefern Reads leer).
-	FirstAvailableVersion uint64 `protobuf:"varint,6,opt,name=first_available_version,json=firstAvailableVersion,proto3" json:"first_available_version,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	Metadata      *StreamMetadata `protobuf:"bytes,5,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StreamInfo) Reset() {
 	*x = StreamInfo{}
-	mi := &file_replaydb_proto_msgTypes[31]
+	mi := &file_replaydb_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2955,7 +2841,7 @@ func (x *StreamInfo) String() string {
 func (*StreamInfo) ProtoMessage() {}
 
 func (x *StreamInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[31]
+	mi := &file_replaydb_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2968,7 +2854,7 @@ func (x *StreamInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamInfo.ProtoReflect.Descriptor instead.
 func (*StreamInfo) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{31}
+	return file_replaydb_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *StreamInfo) GetStream() string {
@@ -3006,13 +2892,6 @@ func (x *StreamInfo) GetMetadata() *StreamMetadata {
 	return nil
 }
 
-func (x *StreamInfo) GetFirstAvailableVersion() uint64 {
-	if x != nil {
-		return x.FirstAvailableVersion
-	}
-	return 0
-}
-
 type SetStreamMetadataRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Ziel-Stream.
@@ -3025,7 +2904,7 @@ type SetStreamMetadataRequest struct {
 
 func (x *SetStreamMetadataRequest) Reset() {
 	*x = SetStreamMetadataRequest{}
-	mi := &file_replaydb_proto_msgTypes[32]
+	mi := &file_replaydb_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3037,7 +2916,7 @@ func (x *SetStreamMetadataRequest) String() string {
 func (*SetStreamMetadataRequest) ProtoMessage() {}
 
 func (x *SetStreamMetadataRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[32]
+	mi := &file_replaydb_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3050,7 +2929,7 @@ func (x *SetStreamMetadataRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetStreamMetadataRequest.ProtoReflect.Descriptor instead.
 func (*SetStreamMetadataRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{32}
+	return file_replaydb_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *SetStreamMetadataRequest) GetStream() string {
@@ -3091,7 +2970,7 @@ type SubscriptionConfig struct {
 
 func (x *SubscriptionConfig) Reset() {
 	*x = SubscriptionConfig{}
-	mi := &file_replaydb_proto_msgTypes[33]
+	mi := &file_replaydb_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3103,7 +2982,7 @@ func (x *SubscriptionConfig) String() string {
 func (*SubscriptionConfig) ProtoMessage() {}
 
 func (x *SubscriptionConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[33]
+	mi := &file_replaydb_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3116,7 +2995,7 @@ func (x *SubscriptionConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubscriptionConfig.ProtoReflect.Descriptor instead.
 func (*SubscriptionConfig) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{33}
+	return file_replaydb_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *SubscriptionConfig) GetName() string {
@@ -3170,7 +3049,7 @@ type CreateSubscriptionRequest struct {
 
 func (x *CreateSubscriptionRequest) Reset() {
 	*x = CreateSubscriptionRequest{}
-	mi := &file_replaydb_proto_msgTypes[34]
+	mi := &file_replaydb_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3182,7 +3061,7 @@ func (x *CreateSubscriptionRequest) String() string {
 func (*CreateSubscriptionRequest) ProtoMessage() {}
 
 func (x *CreateSubscriptionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[34]
+	mi := &file_replaydb_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3195,7 +3074,7 @@ func (x *CreateSubscriptionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateSubscriptionRequest.ProtoReflect.Descriptor instead.
 func (*CreateSubscriptionRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{34}
+	return file_replaydb_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *CreateSubscriptionRequest) GetConfig() *SubscriptionConfig {
@@ -3221,7 +3100,7 @@ type UpdateSubscriptionRequest struct {
 
 func (x *UpdateSubscriptionRequest) Reset() {
 	*x = UpdateSubscriptionRequest{}
-	mi := &file_replaydb_proto_msgTypes[35]
+	mi := &file_replaydb_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3233,7 +3112,7 @@ func (x *UpdateSubscriptionRequest) String() string {
 func (*UpdateSubscriptionRequest) ProtoMessage() {}
 
 func (x *UpdateSubscriptionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[35]
+	mi := &file_replaydb_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3246,7 +3125,7 @@ func (x *UpdateSubscriptionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateSubscriptionRequest.ProtoReflect.Descriptor instead.
 func (*UpdateSubscriptionRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{35}
+	return file_replaydb_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *UpdateSubscriptionRequest) GetName() string {
@@ -3285,18 +3164,15 @@ func (x *UpdateSubscriptionRequest) GetDelivery() DeliveryMode {
 }
 
 type DeleteSubscriptionRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	// true: die Dead-Letter-Queue ($dead-<name>) ebenfalls löschen
-	// (per Truncation-Wasserzeichen, T6.9 — physikalisch räumt Scavenging).
-	DeleteDlq     bool `protobuf:"varint,2,opt,name=delete_dlq,json=deleteDlq,proto3" json:"delete_dlq,omitempty"`
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DeleteSubscriptionRequest) Reset() {
 	*x = DeleteSubscriptionRequest{}
-	mi := &file_replaydb_proto_msgTypes[36]
+	mi := &file_replaydb_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3308,7 +3184,7 @@ func (x *DeleteSubscriptionRequest) String() string {
 func (*DeleteSubscriptionRequest) ProtoMessage() {}
 
 func (x *DeleteSubscriptionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[36]
+	mi := &file_replaydb_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3321,7 +3197,7 @@ func (x *DeleteSubscriptionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSubscriptionRequest.ProtoReflect.Descriptor instead.
 func (*DeleteSubscriptionRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{36}
+	return file_replaydb_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *DeleteSubscriptionRequest) GetName() string {
@@ -3331,27 +3207,18 @@ func (x *DeleteSubscriptionRequest) GetName() string {
 	return ""
 }
 
-func (x *DeleteSubscriptionRequest) GetDeleteDlq() bool {
-	if x != nil {
-		return x.DeleteDlq
-	}
-	return false
-}
-
 type DeleteSubscriptionResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Subscription-State gelöscht (false, wenn es sie nicht gab — kein
-	// Fehler, idempotent).
-	Deleted bool `protobuf:"varint,1,opt,name=deleted,proto3" json:"deleted,omitempty"`
-	// true, wenn delete_dlq gesetzt war und eine DLQ existierte.
-	DlqDeleted    bool `protobuf:"varint,2,opt,name=dlq_deleted,json=dlqDeleted,proto3" json:"dlq_deleted,omitempty"`
+	// Fehler, idempotent). DLQ-Streams bleiben unverändert append-only.
+	Deleted       bool `protobuf:"varint,1,opt,name=deleted,proto3" json:"deleted,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DeleteSubscriptionResponse) Reset() {
 	*x = DeleteSubscriptionResponse{}
-	mi := &file_replaydb_proto_msgTypes[37]
+	mi := &file_replaydb_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3363,7 +3230,7 @@ func (x *DeleteSubscriptionResponse) String() string {
 func (*DeleteSubscriptionResponse) ProtoMessage() {}
 
 func (x *DeleteSubscriptionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[37]
+	mi := &file_replaydb_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3376,19 +3243,12 @@ func (x *DeleteSubscriptionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSubscriptionResponse.ProtoReflect.Descriptor instead.
 func (*DeleteSubscriptionResponse) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{37}
+	return file_replaydb_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *DeleteSubscriptionResponse) GetDeleted() bool {
 	if x != nil {
 		return x.Deleted
-	}
-	return false
-}
-
-func (x *DeleteSubscriptionResponse) GetDlqDeleted() bool {
-	if x != nil {
-		return x.DlqDeleted
 	}
 	return false
 }
@@ -3402,7 +3262,7 @@ type GetSubscriptionInfoRequest struct {
 
 func (x *GetSubscriptionInfoRequest) Reset() {
 	*x = GetSubscriptionInfoRequest{}
-	mi := &file_replaydb_proto_msgTypes[38]
+	mi := &file_replaydb_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3414,7 +3274,7 @@ func (x *GetSubscriptionInfoRequest) String() string {
 func (*GetSubscriptionInfoRequest) ProtoMessage() {}
 
 func (x *GetSubscriptionInfoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[38]
+	mi := &file_replaydb_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3427,7 +3287,7 @@ func (x *GetSubscriptionInfoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSubscriptionInfoRequest.ProtoReflect.Descriptor instead.
 func (*GetSubscriptionInfoRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{38}
+	return file_replaydb_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *GetSubscriptionInfoRequest) GetName() string {
@@ -3466,7 +3326,7 @@ type SubscriptionInfo struct {
 
 func (x *SubscriptionInfo) Reset() {
 	*x = SubscriptionInfo{}
-	mi := &file_replaydb_proto_msgTypes[39]
+	mi := &file_replaydb_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3478,7 +3338,7 @@ func (x *SubscriptionInfo) String() string {
 func (*SubscriptionInfo) ProtoMessage() {}
 
 func (x *SubscriptionInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[39]
+	mi := &file_replaydb_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3491,7 +3351,7 @@ func (x *SubscriptionInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubscriptionInfo.ProtoReflect.Descriptor instead.
 func (*SubscriptionInfo) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{39}
+	return file_replaydb_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *SubscriptionInfo) GetName() string {
@@ -3575,7 +3435,7 @@ type ResetSubscriptionRequest struct {
 
 func (x *ResetSubscriptionRequest) Reset() {
 	*x = ResetSubscriptionRequest{}
-	mi := &file_replaydb_proto_msgTypes[40]
+	mi := &file_replaydb_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3587,7 +3447,7 @@ func (x *ResetSubscriptionRequest) String() string {
 func (*ResetSubscriptionRequest) ProtoMessage() {}
 
 func (x *ResetSubscriptionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[40]
+	mi := &file_replaydb_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3600,7 +3460,7 @@ func (x *ResetSubscriptionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResetSubscriptionRequest.ProtoReflect.Descriptor instead.
 func (*ResetSubscriptionRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{40}
+	return file_replaydb_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *ResetSubscriptionRequest) GetName() string {
@@ -3630,7 +3490,7 @@ type ReplayDeadLettersRequest struct {
 
 func (x *ReplayDeadLettersRequest) Reset() {
 	*x = ReplayDeadLettersRequest{}
-	mi := &file_replaydb_proto_msgTypes[41]
+	mi := &file_replaydb_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3642,7 +3502,7 @@ func (x *ReplayDeadLettersRequest) String() string {
 func (*ReplayDeadLettersRequest) ProtoMessage() {}
 
 func (x *ReplayDeadLettersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[41]
+	mi := &file_replaydb_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3655,7 +3515,7 @@ func (x *ReplayDeadLettersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplayDeadLettersRequest.ProtoReflect.Descriptor instead.
 func (*ReplayDeadLettersRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{41}
+	return file_replaydb_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *ReplayDeadLettersRequest) GetName() string {
@@ -3682,7 +3542,7 @@ type ResolveDeadLettersRequest struct {
 
 func (x *ResolveDeadLettersRequest) Reset() {
 	*x = ResolveDeadLettersRequest{}
-	mi := &file_replaydb_proto_msgTypes[42]
+	mi := &file_replaydb_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3694,7 +3554,7 @@ func (x *ResolveDeadLettersRequest) String() string {
 func (*ResolveDeadLettersRequest) ProtoMessage() {}
 
 func (x *ResolveDeadLettersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[42]
+	mi := &file_replaydb_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3707,7 +3567,7 @@ func (x *ResolveDeadLettersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolveDeadLettersRequest.ProtoReflect.Descriptor instead.
 func (*ResolveDeadLettersRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{42}
+	return file_replaydb_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *ResolveDeadLettersRequest) GetName() string {
@@ -3737,7 +3597,7 @@ type DeadLetterOpResponse struct {
 
 func (x *DeadLetterOpResponse) Reset() {
 	*x = DeadLetterOpResponse{}
-	mi := &file_replaydb_proto_msgTypes[43]
+	mi := &file_replaydb_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3749,7 +3609,7 @@ func (x *DeadLetterOpResponse) String() string {
 func (*DeadLetterOpResponse) ProtoMessage() {}
 
 func (x *DeadLetterOpResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[43]
+	mi := &file_replaydb_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3762,7 +3622,7 @@ func (x *DeadLetterOpResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeadLetterOpResponse.ProtoReflect.Descriptor instead.
 func (*DeadLetterOpResponse) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{43}
+	return file_replaydb_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *DeadLetterOpResponse) GetCount() uint64 {
@@ -3804,7 +3664,7 @@ type ProjectionLimits struct {
 
 func (x *ProjectionLimits) Reset() {
 	*x = ProjectionLimits{}
-	mi := &file_replaydb_proto_msgTypes[44]
+	mi := &file_replaydb_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3816,7 +3676,7 @@ func (x *ProjectionLimits) String() string {
 func (*ProjectionLimits) ProtoMessage() {}
 
 func (x *ProjectionLimits) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[44]
+	mi := &file_replaydb_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3829,7 +3689,7 @@ func (x *ProjectionLimits) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProjectionLimits.ProtoReflect.Descriptor instead.
 func (*ProjectionLimits) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{44}
+	return file_replaydb_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *ProjectionLimits) GetMemoryBytes() uint64 {
@@ -3888,10 +3748,9 @@ type CreateProjectionRequest struct {
 	// None/leer = keine Filterung. Der Checkpoint rückt auch über
 	// gefilterte Events (M1-Regel).
 	Filter *SubscriptionFilter `protobuf:"bytes,3,opt,name=filter,proto3" json:"filter,omitempty"`
-	// Startposition: 0 = ab earliest_global_seq; sonst Catch-up ab
-	// global_seq >= start_seq. Liegt die Startposition unter der frühesten
-	// verfügbaren Position (Retention) → FAILED mit PositionExpiredDetail
-	// (M3.6.6).
+	// Startposition: 0 = ab Position 1; sonst Catch-up ab
+	// global_seq >= start_seq. Das strikt append-only Log bleibt ab Position 1
+	// vollständig lesbar.
 	StartSeq uint64 `protobuf:"varint,4,opt,name=start_seq,json=startSeq,proto3" json:"start_seq,omitempty"`
 	// Ausführungs-Limits; None/Felder 0 = Server-Defaults.
 	Limits        *ProjectionLimits `protobuf:"bytes,5,opt,name=limits,proto3" json:"limits,omitempty"`
@@ -3901,7 +3760,7 @@ type CreateProjectionRequest struct {
 
 func (x *CreateProjectionRequest) Reset() {
 	*x = CreateProjectionRequest{}
-	mi := &file_replaydb_proto_msgTypes[45]
+	mi := &file_replaydb_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3913,7 +3772,7 @@ func (x *CreateProjectionRequest) String() string {
 func (*CreateProjectionRequest) ProtoMessage() {}
 
 func (x *CreateProjectionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[45]
+	mi := &file_replaydb_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3926,7 +3785,7 @@ func (x *CreateProjectionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateProjectionRequest.ProtoReflect.Descriptor instead.
 func (*CreateProjectionRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{45}
+	return file_replaydb_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *CreateProjectionRequest) GetName() string {
@@ -3986,7 +3845,7 @@ type UpdateProjectionRequest struct {
 
 func (x *UpdateProjectionRequest) Reset() {
 	*x = UpdateProjectionRequest{}
-	mi := &file_replaydb_proto_msgTypes[46]
+	mi := &file_replaydb_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3998,7 +3857,7 @@ func (x *UpdateProjectionRequest) String() string {
 func (*UpdateProjectionRequest) ProtoMessage() {}
 
 func (x *UpdateProjectionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[46]
+	mi := &file_replaydb_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4011,7 +3870,7 @@ func (x *UpdateProjectionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateProjectionRequest.ProtoReflect.Descriptor instead.
 func (*UpdateProjectionRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{46}
+	return file_replaydb_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *UpdateProjectionRequest) GetName() string {
@@ -4052,7 +3911,7 @@ type DeleteProjectionRequest struct {
 
 func (x *DeleteProjectionRequest) Reset() {
 	*x = DeleteProjectionRequest{}
-	mi := &file_replaydb_proto_msgTypes[47]
+	mi := &file_replaydb_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4064,7 +3923,7 @@ func (x *DeleteProjectionRequest) String() string {
 func (*DeleteProjectionRequest) ProtoMessage() {}
 
 func (x *DeleteProjectionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[47]
+	mi := &file_replaydb_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4077,7 +3936,7 @@ func (x *DeleteProjectionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteProjectionRequest.ProtoReflect.Descriptor instead.
 func (*DeleteProjectionRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{47}
+	return file_replaydb_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *DeleteProjectionRequest) GetName() string {
@@ -4097,7 +3956,7 @@ type DeleteProjectionResponse struct {
 
 func (x *DeleteProjectionResponse) Reset() {
 	*x = DeleteProjectionResponse{}
-	mi := &file_replaydb_proto_msgTypes[48]
+	mi := &file_replaydb_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4109,7 +3968,7 @@ func (x *DeleteProjectionResponse) String() string {
 func (*DeleteProjectionResponse) ProtoMessage() {}
 
 func (x *DeleteProjectionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[48]
+	mi := &file_replaydb_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4122,7 +3981,7 @@ func (x *DeleteProjectionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteProjectionResponse.ProtoReflect.Descriptor instead.
 func (*DeleteProjectionResponse) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{48}
+	return file_replaydb_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *DeleteProjectionResponse) GetDeleted() bool {
@@ -4142,7 +4001,7 @@ type StartProjectionRequest struct {
 
 func (x *StartProjectionRequest) Reset() {
 	*x = StartProjectionRequest{}
-	mi := &file_replaydb_proto_msgTypes[49]
+	mi := &file_replaydb_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4154,7 +4013,7 @@ func (x *StartProjectionRequest) String() string {
 func (*StartProjectionRequest) ProtoMessage() {}
 
 func (x *StartProjectionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[49]
+	mi := &file_replaydb_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4167,7 +4026,7 @@ func (x *StartProjectionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartProjectionRequest.ProtoReflect.Descriptor instead.
 func (*StartProjectionRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{49}
+	return file_replaydb_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *StartProjectionRequest) GetName() string {
@@ -4187,7 +4046,7 @@ type StopProjectionRequest struct {
 
 func (x *StopProjectionRequest) Reset() {
 	*x = StopProjectionRequest{}
-	mi := &file_replaydb_proto_msgTypes[50]
+	mi := &file_replaydb_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4199,7 +4058,7 @@ func (x *StopProjectionRequest) String() string {
 func (*StopProjectionRequest) ProtoMessage() {}
 
 func (x *StopProjectionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[50]
+	mi := &file_replaydb_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4212,7 +4071,7 @@ func (x *StopProjectionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopProjectionRequest.ProtoReflect.Descriptor instead.
 func (*StopProjectionRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{50}
+	return file_replaydb_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *StopProjectionRequest) GetName() string {
@@ -4232,9 +4091,7 @@ type ResetProjectionRequest struct {
 	// Ziel-Projektion (unbekannt → NotFound).
 	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	// Neuer Checkpoint (auch frühere Position): alle Events <= to_seq
-	// gelten als angewendet. 0 = voller Rebuild (Resume ab Position 1 —
-	// liegt diese unter der frühesten verfügbaren Position → FAILED mit
-	// PositionExpiredDetail).
+	// gelten als angewendet. 0 = voller Rebuild ab Position 1.
 	ToSeq         uint64 `protobuf:"varint,2,opt,name=to_seq,json=toSeq,proto3" json:"to_seq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -4242,7 +4099,7 @@ type ResetProjectionRequest struct {
 
 func (x *ResetProjectionRequest) Reset() {
 	*x = ResetProjectionRequest{}
-	mi := &file_replaydb_proto_msgTypes[51]
+	mi := &file_replaydb_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4254,7 +4111,7 @@ func (x *ResetProjectionRequest) String() string {
 func (*ResetProjectionRequest) ProtoMessage() {}
 
 func (x *ResetProjectionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[51]
+	mi := &file_replaydb_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4267,7 +4124,7 @@ func (x *ResetProjectionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResetProjectionRequest.ProtoReflect.Descriptor instead.
 func (*ResetProjectionRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{51}
+	return file_replaydb_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *ResetProjectionRequest) GetName() string {
@@ -4294,7 +4151,7 @@ type GetProjectionInfoRequest struct {
 
 func (x *GetProjectionInfoRequest) Reset() {
 	*x = GetProjectionInfoRequest{}
-	mi := &file_replaydb_proto_msgTypes[52]
+	mi := &file_replaydb_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4306,7 +4163,7 @@ func (x *GetProjectionInfoRequest) String() string {
 func (*GetProjectionInfoRequest) ProtoMessage() {}
 
 func (x *GetProjectionInfoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[52]
+	mi := &file_replaydb_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4319,7 +4176,7 @@ func (x *GetProjectionInfoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetProjectionInfoRequest.ProtoReflect.Descriptor instead.
 func (*GetProjectionInfoRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{52}
+	return file_replaydb_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *GetProjectionInfoRequest) GetName() string {
@@ -4368,7 +4225,7 @@ type ProjectionInfo struct {
 
 func (x *ProjectionInfo) Reset() {
 	*x = ProjectionInfo{}
-	mi := &file_replaydb_proto_msgTypes[53]
+	mi := &file_replaydb_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4380,7 +4237,7 @@ func (x *ProjectionInfo) String() string {
 func (*ProjectionInfo) ProtoMessage() {}
 
 func (x *ProjectionInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[53]
+	mi := &file_replaydb_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4393,7 +4250,7 @@ func (x *ProjectionInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProjectionInfo.ProtoReflect.Descriptor instead.
 func (*ProjectionInfo) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{53}
+	return file_replaydb_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *ProjectionInfo) GetName() string {
@@ -4486,7 +4343,7 @@ type GetModelRequest struct {
 
 func (x *GetModelRequest) Reset() {
 	*x = GetModelRequest{}
-	mi := &file_replaydb_proto_msgTypes[54]
+	mi := &file_replaydb_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4498,7 +4355,7 @@ func (x *GetModelRequest) String() string {
 func (*GetModelRequest) ProtoMessage() {}
 
 func (x *GetModelRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[54]
+	mi := &file_replaydb_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4511,7 +4368,7 @@ func (x *GetModelRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetModelRequest.ProtoReflect.Descriptor instead.
 func (*GetModelRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{54}
+	return file_replaydb_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *GetModelRequest) GetProjection() string {
@@ -4540,7 +4397,7 @@ type GetModelResponse struct {
 
 func (x *GetModelResponse) Reset() {
 	*x = GetModelResponse{}
-	mi := &file_replaydb_proto_msgTypes[55]
+	mi := &file_replaydb_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4552,7 +4409,7 @@ func (x *GetModelResponse) String() string {
 func (*GetModelResponse) ProtoMessage() {}
 
 func (x *GetModelResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[55]
+	mi := &file_replaydb_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4565,7 +4422,7 @@ func (x *GetModelResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetModelResponse.ProtoReflect.Descriptor instead.
 func (*GetModelResponse) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{55}
+	return file_replaydb_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *GetModelResponse) GetFound() bool {
@@ -4601,7 +4458,7 @@ type ScanModelsRequest struct {
 
 func (x *ScanModelsRequest) Reset() {
 	*x = ScanModelsRequest{}
-	mi := &file_replaydb_proto_msgTypes[56]
+	mi := &file_replaydb_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4613,7 +4470,7 @@ func (x *ScanModelsRequest) String() string {
 func (*ScanModelsRequest) ProtoMessage() {}
 
 func (x *ScanModelsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[56]
+	mi := &file_replaydb_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4626,7 +4483,7 @@ func (x *ScanModelsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScanModelsRequest.ProtoReflect.Descriptor instead.
 func (*ScanModelsRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{56}
+	return file_replaydb_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *ScanModelsRequest) GetProjection() string {
@@ -4663,7 +4520,7 @@ type ModelEntry struct {
 
 func (x *ModelEntry) Reset() {
 	*x = ModelEntry{}
-	mi := &file_replaydb_proto_msgTypes[57]
+	mi := &file_replaydb_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4675,7 +4532,7 @@ func (x *ModelEntry) String() string {
 func (*ModelEntry) ProtoMessage() {}
 
 func (x *ModelEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[57]
+	mi := &file_replaydb_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4688,7 +4545,7 @@ func (x *ModelEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelEntry.ProtoReflect.Descriptor instead.
 func (*ModelEntry) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{57}
+	return file_replaydb_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *ModelEntry) GetKey() string {
@@ -4729,7 +4586,7 @@ type IndexQueryRequest struct {
 
 func (x *IndexQueryRequest) Reset() {
 	*x = IndexQueryRequest{}
-	mi := &file_replaydb_proto_msgTypes[58]
+	mi := &file_replaydb_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4741,7 +4598,7 @@ func (x *IndexQueryRequest) String() string {
 func (*IndexQueryRequest) ProtoMessage() {}
 
 func (x *IndexQueryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[58]
+	mi := &file_replaydb_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4754,7 +4611,7 @@ func (x *IndexQueryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IndexQueryRequest.ProtoReflect.Descriptor instead.
 func (*IndexQueryRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{58}
+	return file_replaydb_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *IndexQueryRequest) GetProjection() string {
@@ -4811,7 +4668,7 @@ type WaitForProjectionRequest struct {
 
 func (x *WaitForProjectionRequest) Reset() {
 	*x = WaitForProjectionRequest{}
-	mi := &file_replaydb_proto_msgTypes[59]
+	mi := &file_replaydb_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4823,7 +4680,7 @@ func (x *WaitForProjectionRequest) String() string {
 func (*WaitForProjectionRequest) ProtoMessage() {}
 
 func (x *WaitForProjectionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[59]
+	mi := &file_replaydb_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4836,7 +4693,7 @@ func (x *WaitForProjectionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WaitForProjectionRequest.ProtoReflect.Descriptor instead.
 func (*WaitForProjectionRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{59}
+	return file_replaydb_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *WaitForProjectionRequest) GetName() string {
@@ -4871,7 +4728,7 @@ type WaitForProjectionResponse struct {
 
 func (x *WaitForProjectionResponse) Reset() {
 	*x = WaitForProjectionResponse{}
-	mi := &file_replaydb_proto_msgTypes[60]
+	mi := &file_replaydb_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4883,7 +4740,7 @@ func (x *WaitForProjectionResponse) String() string {
 func (*WaitForProjectionResponse) ProtoMessage() {}
 
 func (x *WaitForProjectionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[60]
+	mi := &file_replaydb_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4896,7 +4753,7 @@ func (x *WaitForProjectionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WaitForProjectionResponse.ProtoReflect.Descriptor instead.
 func (*WaitForProjectionResponse) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{60}
+	return file_replaydb_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *WaitForProjectionResponse) GetCheckpoint() uint64 {
@@ -4908,8 +4765,9 @@ func (x *WaitForProjectionResponse) GetCheckpoint() uint64 {
 
 // Setzt den einzigen Snapshot eines Streams (überschreibt einen
 // bestehenden). Client-supplied, opake Bytes (A8) — die DB kennt keine
-// Aggregat-Schemas. DURABLE bei Ack: synchroner Flush + fsync (M3.6.3,
-// bewusst anders als Subscription-Checkpoints).
+// Aggregat-Schemas. DURABLE bei Ack: synchroner LSM-Flush + fsync
+// (M3.6.3, bewusst anders als Subscription-Checkpoints) — Snapshots
+// sind System-State in der LSM und laufen nicht über das Log-Manifest.
 type SetSnapshotRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Ziel-Stream (unbekannt → NotFound).
@@ -4927,7 +4785,7 @@ type SetSnapshotRequest struct {
 
 func (x *SetSnapshotRequest) Reset() {
 	*x = SetSnapshotRequest{}
-	mi := &file_replaydb_proto_msgTypes[61]
+	mi := &file_replaydb_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4939,7 +4797,7 @@ func (x *SetSnapshotRequest) String() string {
 func (*SetSnapshotRequest) ProtoMessage() {}
 
 func (x *SetSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[61]
+	mi := &file_replaydb_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4952,7 +4810,7 @@ func (x *SetSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*SetSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{61}
+	return file_replaydb_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *SetSnapshotRequest) GetStream() string {
@@ -4989,7 +4847,7 @@ type SetSnapshotResponse struct {
 
 func (x *SetSnapshotResponse) Reset() {
 	*x = SetSnapshotResponse{}
-	mi := &file_replaydb_proto_msgTypes[62]
+	mi := &file_replaydb_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5001,7 +4859,7 @@ func (x *SetSnapshotResponse) String() string {
 func (*SetSnapshotResponse) ProtoMessage() {}
 
 func (x *SetSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[62]
+	mi := &file_replaydb_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5014,7 +4872,7 @@ func (x *SetSnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetSnapshotResponse.ProtoReflect.Descriptor instead.
 func (*SetSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{62}
+	return file_replaydb_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *SetSnapshotResponse) GetStream() string {
@@ -5041,7 +4899,7 @@ type GetSnapshotRequest struct {
 
 func (x *GetSnapshotRequest) Reset() {
 	*x = GetSnapshotRequest{}
-	mi := &file_replaydb_proto_msgTypes[63]
+	mi := &file_replaydb_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5053,7 +4911,7 @@ func (x *GetSnapshotRequest) String() string {
 func (*GetSnapshotRequest) ProtoMessage() {}
 
 func (x *GetSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[63]
+	mi := &file_replaydb_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5066,7 +4924,7 @@ func (x *GetSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*GetSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{63}
+	return file_replaydb_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *GetSnapshotRequest) GetStream() string {
@@ -5078,8 +4936,7 @@ func (x *GetSnapshotRequest) GetStream() string {
 
 // Snapshot eines Streams; found = false, wenn keiner existiert (kein
 // Fehler). Basis des SDK-Replay-Helfers: Snapshot laden + ReadStream ab
-// version + 1; Lücke erkannt (first_available_version > version + 1) →
-// Snapshot unbrauchbar → Replay von vorn (M3.6.3).
+// version + 1. Streams sind strikt append-only und bleiben lückenlos lesbar.
 type SnapshotInfo struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Stream-Name.
@@ -5089,18 +4946,14 @@ type SnapshotInfo struct {
 	// Version, an die der Snapshot gebunden ist (0, wenn found = false).
 	Version uint64 `protobuf:"varint,3,opt,name=version,proto3" json:"version,omitempty"`
 	// Opake Snapshot-Bytes (leer, wenn found = false).
-	Payload []byte `protobuf:"bytes,4,opt,name=payload,proto3" json:"payload,omitempty"`
-	// Früheste VERFÜGBARE stream_version (Truncation/Retention, T6.9 —
-	// gleiche Semantik wie StreamInfo.first_available_version; 0 = Stream
-	// existiert nicht).
-	FirstAvailableVersion uint64 `protobuf:"varint,5,opt,name=first_available_version,json=firstAvailableVersion,proto3" json:"first_available_version,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	Payload       []byte `protobuf:"bytes,4,opt,name=payload,proto3" json:"payload,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SnapshotInfo) Reset() {
 	*x = SnapshotInfo{}
-	mi := &file_replaydb_proto_msgTypes[64]
+	mi := &file_replaydb_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5112,7 +4965,7 @@ func (x *SnapshotInfo) String() string {
 func (*SnapshotInfo) ProtoMessage() {}
 
 func (x *SnapshotInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[64]
+	mi := &file_replaydb_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5125,7 +4978,7 @@ func (x *SnapshotInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotInfo.ProtoReflect.Descriptor instead.
 func (*SnapshotInfo) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{64}
+	return file_replaydb_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *SnapshotInfo) GetStream() string {
@@ -5156,13 +5009,6 @@ func (x *SnapshotInfo) GetPayload() []byte {
 	return nil
 }
 
-func (x *SnapshotInfo) GetFirstAvailableVersion() uint64 {
-	if x != nil {
-		return x.FirstAvailableVersion
-	}
-	return 0
-}
-
 type DeleteSnapshotRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Ziel-Stream.
@@ -5173,7 +5019,7 @@ type DeleteSnapshotRequest struct {
 
 func (x *DeleteSnapshotRequest) Reset() {
 	*x = DeleteSnapshotRequest{}
-	mi := &file_replaydb_proto_msgTypes[65]
+	mi := &file_replaydb_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5185,7 +5031,7 @@ func (x *DeleteSnapshotRequest) String() string {
 func (*DeleteSnapshotRequest) ProtoMessage() {}
 
 func (x *DeleteSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[65]
+	mi := &file_replaydb_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5198,7 +5044,7 @@ func (x *DeleteSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*DeleteSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{65}
+	return file_replaydb_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *DeleteSnapshotRequest) GetStream() string {
@@ -5218,7 +5064,7 @@ type DeleteSnapshotResponse struct {
 
 func (x *DeleteSnapshotResponse) Reset() {
 	*x = DeleteSnapshotResponse{}
-	mi := &file_replaydb_proto_msgTypes[66]
+	mi := &file_replaydb_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5230,7 +5076,7 @@ func (x *DeleteSnapshotResponse) String() string {
 func (*DeleteSnapshotResponse) ProtoMessage() {}
 
 func (x *DeleteSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[66]
+	mi := &file_replaydb_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5243,7 +5089,7 @@ func (x *DeleteSnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSnapshotResponse.ProtoReflect.Descriptor instead.
 func (*DeleteSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{66}
+	return file_replaydb_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *DeleteSnapshotResponse) GetDeleted() bool {
@@ -5263,7 +5109,7 @@ type ServerStatsRequest struct {
 
 func (x *ServerStatsRequest) Reset() {
 	*x = ServerStatsRequest{}
-	mi := &file_replaydb_proto_msgTypes[67]
+	mi := &file_replaydb_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5275,7 +5121,7 @@ func (x *ServerStatsRequest) String() string {
 func (*ServerStatsRequest) ProtoMessage() {}
 
 func (x *ServerStatsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[67]
+	mi := &file_replaydb_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5288,7 +5134,7 @@ func (x *ServerStatsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServerStatsRequest.ProtoReflect.Descriptor instead.
 func (*ServerStatsRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{67}
+	return file_replaydb_proto_rawDescGZIP(), []int{66}
 }
 
 // Server-Statistik (Antwort auf ServerStats): Engine-Zähler aus
@@ -5300,8 +5146,6 @@ type ServerStatsResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Letzte global_seq des Logs (0 = leer).
 	LastGlobalSeq uint64 `protobuf:"varint,1,opt,name=last_global_seq,json=lastGlobalSeq,proto3" json:"last_global_seq,omitempty"`
-	// Früheste VERFÜGBARE global_seq (Retention/Scavenging, T6.8/T6.10).
-	EarliestGlobalSeq uint64 `protobuf:"varint,2,opt,name=earliest_global_seq,json=earliestGlobalSeq,proto3" json:"earliest_global_seq,omitempty"`
 	// Index-High-Water: letzte vom Indexer verarbeitete Position
 	// (LSM-MANIFEST, T3.3).
 	IndexHighWater uint64 `protobuf:"varint,3,opt,name=index_high_water,json=indexHighWater,proto3" json:"index_high_water,omitempty"`
@@ -5333,7 +5177,7 @@ type ServerStatsResponse struct {
 
 func (x *ServerStatsResponse) Reset() {
 	*x = ServerStatsResponse{}
-	mi := &file_replaydb_proto_msgTypes[68]
+	mi := &file_replaydb_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5345,7 +5189,7 @@ func (x *ServerStatsResponse) String() string {
 func (*ServerStatsResponse) ProtoMessage() {}
 
 func (x *ServerStatsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[68]
+	mi := &file_replaydb_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5358,19 +5202,12 @@ func (x *ServerStatsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServerStatsResponse.ProtoReflect.Descriptor instead.
 func (*ServerStatsResponse) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{68}
+	return file_replaydb_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *ServerStatsResponse) GetLastGlobalSeq() uint64 {
 	if x != nil {
 		return x.LastGlobalSeq
-	}
-	return 0
-}
-
-func (x *ServerStatsResponse) GetEarliestGlobalSeq() uint64 {
-	if x != nil {
-		return x.EarliestGlobalSeq
 	}
 	return 0
 }
@@ -5476,7 +5313,7 @@ type ListStreamsRequest struct {
 
 func (x *ListStreamsRequest) Reset() {
 	*x = ListStreamsRequest{}
-	mi := &file_replaydb_proto_msgTypes[69]
+	mi := &file_replaydb_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5488,7 +5325,7 @@ func (x *ListStreamsRequest) String() string {
 func (*ListStreamsRequest) ProtoMessage() {}
 
 func (x *ListStreamsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[69]
+	mi := &file_replaydb_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5501,7 +5338,7 @@ func (x *ListStreamsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListStreamsRequest.ProtoReflect.Descriptor instead.
 func (*ListStreamsRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{69}
+	return file_replaydb_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *ListStreamsRequest) GetPrefix() string {
@@ -5537,7 +5374,7 @@ type ListStreamsResponse struct {
 
 func (x *ListStreamsResponse) Reset() {
 	*x = ListStreamsResponse{}
-	mi := &file_replaydb_proto_msgTypes[70]
+	mi := &file_replaydb_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5549,7 +5386,7 @@ func (x *ListStreamsResponse) String() string {
 func (*ListStreamsResponse) ProtoMessage() {}
 
 func (x *ListStreamsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[70]
+	mi := &file_replaydb_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5562,7 +5399,7 @@ func (x *ListStreamsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListStreamsResponse.ProtoReflect.Descriptor instead.
 func (*ListStreamsResponse) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{70}
+	return file_replaydb_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *ListStreamsResponse) GetStreams() []*StreamInfo {
@@ -5583,7 +5420,7 @@ type BackupRequest struct {
 
 func (x *BackupRequest) Reset() {
 	*x = BackupRequest{}
-	mi := &file_replaydb_proto_msgTypes[71]
+	mi := &file_replaydb_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5595,7 +5432,7 @@ func (x *BackupRequest) String() string {
 func (*BackupRequest) ProtoMessage() {}
 
 func (x *BackupRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[71]
+	mi := &file_replaydb_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5608,7 +5445,7 @@ func (x *BackupRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupRequest.ProtoReflect.Descriptor instead.
 func (*BackupRequest) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{71}
+	return file_replaydb_proto_rawDescGZIP(), []int{70}
 }
 
 // Strom-Element des Backup (Server-Streaming): GENAU EIN Header als
@@ -5629,7 +5466,7 @@ type BackupMessage struct {
 
 func (x *BackupMessage) Reset() {
 	*x = BackupMessage{}
-	mi := &file_replaydb_proto_msgTypes[72]
+	mi := &file_replaydb_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5641,7 +5478,7 @@ func (x *BackupMessage) String() string {
 func (*BackupMessage) ProtoMessage() {}
 
 func (x *BackupMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[72]
+	mi := &file_replaydb_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5654,7 +5491,7 @@ func (x *BackupMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupMessage.ProtoReflect.Descriptor instead.
 func (*BackupMessage) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{72}
+	return file_replaydb_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *BackupMessage) GetKind() isBackupMessage_Kind {
@@ -5706,7 +5543,7 @@ func (*BackupMessage_Chunk) isBackupMessage_Kind() {}
 // sind zugleich die Restore-Verifikationsbasis (M4.5.2).
 type BackupHeader struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Format-Version des Backup-Stroms; aktuell 1. Erweiterungspunkt für
+	// Format-Version des Backup-Stroms; aktuell 3. Erweiterungspunkt für
 	// inkrementelle Backups/Kompression (M4.8) — Restore lehnt fremde
 	// Versionen ab (backup_error).
 	FormatVersion uint32 `protobuf:"varint,1,opt,name=format_version,json=formatVersion,proto3" json:"format_version,omitempty"`
@@ -5715,9 +5552,6 @@ type BackupHeader struct {
 	EngineVersion string `protobuf:"bytes,2,opt,name=engine_version,json=engineVersion,proto3" json:"engine_version,omitempty"`
 	// Nächste global_seq des fixierten Standes (log-Manifest).
 	NextGlobalSeq uint64 `protobuf:"varint,3,opt,name=next_global_seq,json=nextGlobalSeq,proto3" json:"next_global_seq,omitempty"`
-	// Früheste VERFÜGBARE global_seq des Standes (Retention-Lage im
-	// Moment der Grenzfixierung).
-	EarliestGlobalSeq uint64 `protobuf:"varint,4,opt,name=earliest_global_seq,json=earliestGlobalSeq,proto3" json:"earliest_global_seq,omitempty"`
 	// Letzte indizierte Position des Standes (LSM-MANIFEST).
 	LastIndexedSeq uint64 `protobuf:"varint,5,opt,name=last_indexed_seq,json=lastIndexedSeq,proto3" json:"last_indexed_seq,omitempty"`
 	// Dateifest des Standes: alles, was der Restore schreibt — Pfade
@@ -5729,7 +5563,7 @@ type BackupHeader struct {
 
 func (x *BackupHeader) Reset() {
 	*x = BackupHeader{}
-	mi := &file_replaydb_proto_msgTypes[73]
+	mi := &file_replaydb_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5741,7 +5575,7 @@ func (x *BackupHeader) String() string {
 func (*BackupHeader) ProtoMessage() {}
 
 func (x *BackupHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[73]
+	mi := &file_replaydb_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5754,7 +5588,7 @@ func (x *BackupHeader) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupHeader.ProtoReflect.Descriptor instead.
 func (*BackupHeader) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{73}
+	return file_replaydb_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *BackupHeader) GetFormatVersion() uint32 {
@@ -5774,13 +5608,6 @@ func (x *BackupHeader) GetEngineVersion() string {
 func (x *BackupHeader) GetNextGlobalSeq() uint64 {
 	if x != nil {
 		return x.NextGlobalSeq
-	}
-	return 0
-}
-
-func (x *BackupHeader) GetEarliestGlobalSeq() uint64 {
-	if x != nil {
-		return x.EarliestGlobalSeq
 	}
 	return 0
 }
@@ -5818,7 +5645,7 @@ type BackupFile struct {
 
 func (x *BackupFile) Reset() {
 	*x = BackupFile{}
-	mi := &file_replaydb_proto_msgTypes[74]
+	mi := &file_replaydb_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5830,7 +5657,7 @@ func (x *BackupFile) String() string {
 func (*BackupFile) ProtoMessage() {}
 
 func (x *BackupFile) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[74]
+	mi := &file_replaydb_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5843,7 +5670,7 @@ func (x *BackupFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupFile.ProtoReflect.Descriptor instead.
 func (*BackupFile) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{74}
+	return file_replaydb_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *BackupFile) GetPath() string {
@@ -5882,7 +5709,7 @@ type BackupChunk struct {
 
 func (x *BackupChunk) Reset() {
 	*x = BackupChunk{}
-	mi := &file_replaydb_proto_msgTypes[75]
+	mi := &file_replaydb_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5894,7 +5721,7 @@ func (x *BackupChunk) String() string {
 func (*BackupChunk) ProtoMessage() {}
 
 func (x *BackupChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[75]
+	mi := &file_replaydb_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5907,7 +5734,7 @@ func (x *BackupChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupChunk.ProtoReflect.Descriptor instead.
 func (*BackupChunk) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{75}
+	return file_replaydb_proto_rawDescGZIP(), []int{74}
 }
 
 func (x *BackupChunk) GetPath() string {
@@ -5940,7 +5767,7 @@ type RestoreMessage struct {
 
 func (x *RestoreMessage) Reset() {
 	*x = RestoreMessage{}
-	mi := &file_replaydb_proto_msgTypes[76]
+	mi := &file_replaydb_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5952,7 +5779,7 @@ func (x *RestoreMessage) String() string {
 func (*RestoreMessage) ProtoMessage() {}
 
 func (x *RestoreMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[76]
+	mi := &file_replaydb_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5965,7 +5792,7 @@ func (x *RestoreMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreMessage.ProtoReflect.Descriptor instead.
 func (*RestoreMessage) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{76}
+	return file_replaydb_proto_rawDescGZIP(), []int{75}
 }
 
 func (x *RestoreMessage) GetKind() isRestoreMessage_Kind {
@@ -6031,7 +5858,7 @@ type RestoreStart struct {
 
 func (x *RestoreStart) Reset() {
 	*x = RestoreStart{}
-	mi := &file_replaydb_proto_msgTypes[77]
+	mi := &file_replaydb_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6043,7 +5870,7 @@ func (x *RestoreStart) String() string {
 func (*RestoreStart) ProtoMessage() {}
 
 func (x *RestoreStart) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[77]
+	mi := &file_replaydb_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6056,7 +5883,7 @@ func (x *RestoreStart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreStart.ProtoReflect.Descriptor instead.
 func (*RestoreStart) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{77}
+	return file_replaydb_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *RestoreStart) GetTargetDir() string {
@@ -6084,8 +5911,6 @@ type RestoreResponse struct {
 	// Wiederhergestellte nächste global_seq (aus dem Ziel-log-Manifest,
 	// nach der Probe).
 	NextGlobalSeq uint64 `protobuf:"varint,1,opt,name=next_global_seq,json=nextGlobalSeq,proto3" json:"next_global_seq,omitempty"`
-	// Früheste verfügbare global_seq des wiederhergestellten Standes.
-	EarliestGlobalSeq uint64 `protobuf:"varint,2,opt,name=earliest_global_seq,json=earliestGlobalSeq,proto3" json:"earliest_global_seq,omitempty"`
 	// Letzte indizierte Position des wiederhergestellten Standes.
 	LastIndexedSeq uint64 `protobuf:"varint,3,opt,name=last_indexed_seq,json=lastIndexedSeq,proto3" json:"last_indexed_seq,omitempty"`
 	// Recovery-Probe grün (Stand konsistent). false nur in defensiven
@@ -6098,7 +5923,7 @@ type RestoreResponse struct {
 
 func (x *RestoreResponse) Reset() {
 	*x = RestoreResponse{}
-	mi := &file_replaydb_proto_msgTypes[78]
+	mi := &file_replaydb_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6110,7 +5935,7 @@ func (x *RestoreResponse) String() string {
 func (*RestoreResponse) ProtoMessage() {}
 
 func (x *RestoreResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_replaydb_proto_msgTypes[78]
+	mi := &file_replaydb_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6123,19 +5948,12 @@ func (x *RestoreResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreResponse.ProtoReflect.Descriptor instead.
 func (*RestoreResponse) Descriptor() ([]byte, []int) {
-	return file_replaydb_proto_rawDescGZIP(), []int{78}
+	return file_replaydb_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *RestoreResponse) GetNextGlobalSeq() uint64 {
 	if x != nil {
 		return x.NextGlobalSeq
-	}
-	return 0
-}
-
-func (x *RestoreResponse) GetEarliestGlobalSeq() uint64 {
-	if x != nil {
-		return x.EarliestGlobalSeq
 	}
 	return 0
 }
@@ -6308,9 +6126,7 @@ const file_replaydb_proto_rawDesc = "" +
 	"\rexpected_kind\x18\x02 \x01(\x0e2\x1d.replaydb.ExpectedVersionKindR\fexpectedKind\x12)\n" +
 	"\x10expected_version\x18\x03 \x01(\x04R\x0fexpectedVersion\x12#\n" +
 	"\rstream_exists\x18\x04 \x01(\bR\fstreamExists\x12%\n" +
-	"\x0eactual_version\x18\x05 \x01(\x04R\ractualVersion\"F\n" +
-	"\x15PositionExpiredDetail\x12-\n" +
-	"\x12earliest_available\x18\x01 \x01(\x04R\x11earliestAvailable\"\x83\x01\n" +
+	"\x0eactual_version\x18\x05 \x01(\x04R\ractualVersion\"\x83\x01\n" +
 	"\x15UniqueViolationDetail\x12\x14\n" +
 	"\x05field\x18\x01 \x01(\tR\x05field\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value\x12!\n" +
@@ -6326,39 +6142,29 @@ const file_replaydb_proto_rawDesc = "" +
 	"\x0fAuthErrorDetail\x12\x16\n" +
 	"\x06reason\x18\x01 \x01(\tR\x06reason\"+\n" +
 	"\x11BackupErrorDetail\x12\x16\n" +
-	"\x06reason\x18\x01 \x01(\tR\x06reason\"\xe0\x03\n" +
+	"\x06reason\x18\x01 \x01(\tR\x06reason\"\xaa\x03\n" +
 	"\vErrorDetail\x12\\\n" +
 	"\x16wrong_expected_version\x18\x01 \x01(\v2$.replaydb.WrongExpectedVersionDetailH\x00R\x14wrongExpectedVersion\x12L\n" +
-	"\x10position_expired\x18\x02 \x01(\v2\x1f.replaydb.PositionExpiredDetailH\x00R\x0fpositionExpired\x12L\n" +
 	"\x10unique_violation\x18\x03 \x01(\v2\x1f.replaydb.UniqueViolationDetailH\x00R\x0funiqueViolation\x12O\n" +
 	"\x11projection_status\x18\x04 \x01(\v2 .replaydb.ProjectionStatusDetailH\x00R\x10projectionStatus\x12:\n" +
 	"\n" +
 	"auth_error\x18\x05 \x01(\v2\x19.replaydb.AuthErrorDetailH\x00R\tauthError\x12@\n" +
 	"\fbackup_error\x18\x06 \x01(\v2\x1b.replaydb.BackupErrorDetailH\x00R\vbackupErrorB\b\n" +
-	"\x06detail\".\n" +
+	"\x06detailJ\x04\b\x02\x10\x03R\x10position_expired\".\n" +
 	"\x14GetStreamInfoRequest\x12\x16\n" +
-	"\x06stream\x18\x01 \x01(\tR\x06stream\"\xce\x02\n" +
+	"\x06stream\x18\x01 \x01(\tR\x06stream\"\xc5\x01\n" +
 	"\x0eStreamMetadata\x12*\n" +
-	"\x05fsync\x18\x01 \x01(\x0e2\x14.replaydb.FsyncLevelR\x05fsync\x12*\n" +
-	"\x11fsync_periodic_ms\x18\x02 \x01(\x04R\x0ffsyncPeriodicMs\x12\x1b\n" +
-	"\tce_strict\x18\x03 \x01(\bR\bceStrict\x12 \n" +
-	"\tmax_count\x18\x04 \x01(\x04H\x00R\bmaxCount\x88\x01\x01\x12!\n" +
-	"\n" +
-	"max_age_ms\x18\x05 \x01(\x04H\x01R\bmaxAgeMs\x88\x01\x01\x12,\n" +
-	"\x0ftruncate_before\x18\x06 \x01(\x04H\x02R\x0etruncateBefore\x88\x01\x01\x12#\n" +
-	"\runique_fields\x18\a \x03(\tR\funiqueFieldsB\f\n" +
-	"\n" +
-	"_max_countB\r\n" +
-	"\v_max_age_msB\x12\n" +
-	"\x10_truncate_before\"\xf5\x01\n" +
+	"\x05fsync\x18\x01 \x01(\x0e2\x14.replaydb.FsyncLevelR\x05fsync\x12\x1b\n" +
+	"\tce_strict\x18\x03 \x01(\bR\bceStrict\x12#\n" +
+	"\runique_fields\x18\a \x03(\tR\funiqueFieldsJ\x04\b\x02\x10\x03J\x04\b\x04\x10\aR\x11fsync_periodic_msR\tmax_countR\n" +
+	"max_age_msR\x0ftruncate_before\"\xdc\x01\n" +
 	"\n" +
 	"StreamInfo\x12\x16\n" +
 	"\x06stream\x18\x01 \x01(\tR\x06stream\x12\x16\n" +
 	"\x06exists\x18\x02 \x01(\bR\x06exists\x12!\n" +
 	"\flast_version\x18\x03 \x01(\x04R\vlastVersion\x12&\n" +
 	"\x0flast_global_seq\x18\x04 \x01(\x04R\rlastGlobalSeq\x124\n" +
-	"\bmetadata\x18\x05 \x01(\v2\x18.replaydb.StreamMetadataR\bmetadata\x126\n" +
-	"\x17first_available_version\x18\x06 \x01(\x04R\x15firstAvailableVersion\"h\n" +
+	"\bmetadata\x18\x05 \x01(\v2\x18.replaydb.StreamMetadataR\bmetadataJ\x04\b\x06\x10\aR\x17first_available_version\"h\n" +
 	"\x18SetStreamMetadataRequest\x12\x16\n" +
 	"\x06stream\x18\x01 \x01(\tR\x06stream\x124\n" +
 	"\bmetadata\x18\x02 \x01(\v2\x18.replaydb.StreamMetadataR\bmetadata\"\x99\x02\n" +
@@ -6378,15 +6184,12 @@ const file_replaydb_proto_rawDesc = "" +
 	"\x06filter\x18\x03 \x01(\v2\x1c.replaydb.SubscriptionFilterR\x06filter\x120\n" +
 	"\x05group\x18\x04 \x01(\v2\x15.replaydb.GroupConfigH\x00R\x05group\x88\x01\x01\x122\n" +
 	"\bdelivery\x18\x05 \x01(\x0e2\x16.replaydb.DeliveryModeR\bdeliveryB\b\n" +
-	"\x06_group\"N\n" +
+	"\x06_group\"A\n" +
 	"\x19DeleteSubscriptionRequest\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1d\n" +
-	"\n" +
-	"delete_dlq\x18\x02 \x01(\bR\tdeleteDlq\"W\n" +
+	"\x04name\x18\x01 \x01(\tR\x04nameJ\x04\b\x02\x10\x03R\n" +
+	"delete_dlq\"I\n" +
 	"\x1aDeleteSubscriptionResponse\x12\x18\n" +
-	"\adeleted\x18\x01 \x01(\bR\adeleted\x12\x1f\n" +
-	"\vdlq_deleted\x18\x02 \x01(\bR\n" +
-	"dlqDeleted\"0\n" +
+	"\adeleted\x18\x01 \x01(\bR\adeletedJ\x04\b\x02\x10\x03R\vdlq_deleted\"0\n" +
 	"\x1aGetSubscriptionInfoRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\"\x86\x03\n" +
 	"\x10SubscriptionInfo\x12\x12\n" +
@@ -6511,21 +6314,19 @@ const file_replaydb_proto_rawDesc = "" +
 	"\x06stream\x18\x01 \x01(\tR\x06stream\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\x04R\aversion\",\n" +
 	"\x12GetSnapshotRequest\x12\x16\n" +
-	"\x06stream\x18\x01 \x01(\tR\x06stream\"\xa8\x01\n" +
+	"\x06stream\x18\x01 \x01(\tR\x06stream\"\x8f\x01\n" +
 	"\fSnapshotInfo\x12\x16\n" +
 	"\x06stream\x18\x01 \x01(\tR\x06stream\x12\x14\n" +
 	"\x05found\x18\x02 \x01(\bR\x05found\x12\x18\n" +
 	"\aversion\x18\x03 \x01(\x04R\aversion\x12\x18\n" +
-	"\apayload\x18\x04 \x01(\fR\apayload\x126\n" +
-	"\x17first_available_version\x18\x05 \x01(\x04R\x15firstAvailableVersion\"/\n" +
+	"\apayload\x18\x04 \x01(\fR\apayloadJ\x04\b\x05\x10\x06R\x17first_available_version\"/\n" +
 	"\x15DeleteSnapshotRequest\x12\x16\n" +
 	"\x06stream\x18\x01 \x01(\tR\x06stream\"2\n" +
 	"\x16DeleteSnapshotResponse\x12\x18\n" +
 	"\adeleted\x18\x01 \x01(\bR\adeleted\"\x14\n" +
-	"\x12ServerStatsRequest\"\x85\x04\n" +
+	"\x12ServerStatsRequest\"\xf0\x03\n" +
 	"\x13ServerStatsResponse\x12&\n" +
-	"\x0flast_global_seq\x18\x01 \x01(\x04R\rlastGlobalSeq\x12.\n" +
-	"\x13earliest_global_seq\x18\x02 \x01(\x04R\x11earliestGlobalSeq\x12(\n" +
+	"\x0flast_global_seq\x18\x01 \x01(\x04R\rlastGlobalSeq\x12(\n" +
 	"\x10index_high_water\x18\x03 \x01(\x04R\x0eindexHighWater\x12\x1b\n" +
 	"\tindex_lag\x18\x04 \x01(\x04R\bindexLag\x12%\n" +
 	"\x0ememtable_bytes\x18\x05 \x01(\x04R\rmemtableBytes\x12\x1f\n" +
@@ -6540,7 +6341,7 @@ const file_replaydb_proto_rawDesc = "" +
 	"indexBytes\x121\n" +
 	"\x14subscriptions_active\x18\v \x01(\x04R\x13subscriptionsActive\x12-\n" +
 	"\x12projections_active\x18\f \x01(\x04R\x11projectionsActive\x12%\n" +
-	"\x0euptime_seconds\x18\r \x01(\x04R\ruptimeSeconds\"T\n" +
+	"\x0euptime_seconds\x18\r \x01(\x04R\ruptimeSecondsJ\x04\b\x02\x10\x03R\x13earliest_global_seq\"T\n" +
 	"\x12ListStreamsRequest\x12\x16\n" +
 	"\x06prefix\x18\x01 \x01(\tR\x06prefix\x12\x14\n" +
 	"\x05after\x18\x02 \x01(\tR\x05after\x12\x10\n" +
@@ -6551,14 +6352,13 @@ const file_replaydb_proto_rawDesc = "" +
 	"\rBackupMessage\x120\n" +
 	"\x06header\x18\x01 \x01(\v2\x16.replaydb.BackupHeaderH\x00R\x06header\x12-\n" +
 	"\x05chunk\x18\x02 \x01(\v2\x15.replaydb.BackupChunkH\x00R\x05chunkB\x06\n" +
-	"\x04kind\"\x8a\x02\n" +
+	"\x04kind\"\xf5\x01\n" +
 	"\fBackupHeader\x12%\n" +
 	"\x0eformat_version\x18\x01 \x01(\rR\rformatVersion\x12%\n" +
 	"\x0eengine_version\x18\x02 \x01(\tR\rengineVersion\x12&\n" +
-	"\x0fnext_global_seq\x18\x03 \x01(\x04R\rnextGlobalSeq\x12.\n" +
-	"\x13earliest_global_seq\x18\x04 \x01(\x04R\x11earliestGlobalSeq\x12(\n" +
+	"\x0fnext_global_seq\x18\x03 \x01(\x04R\rnextGlobalSeq\x12(\n" +
 	"\x10last_indexed_seq\x18\x05 \x01(\x04R\x0elastIndexedSeq\x12*\n" +
-	"\x05files\x18\x06 \x03(\v2\x14.replaydb.BackupFileR\x05files\"L\n" +
+	"\x05files\x18\x06 \x03(\v2\x14.replaydb.BackupFileR\x05filesJ\x04\b\x04\x10\x05R\x13earliest_global_seq\"L\n" +
 	"\n" +
 	"BackupFile\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
@@ -6574,12 +6374,11 @@ const file_replaydb_proto_rawDesc = "" +
 	"\fRestoreStart\x12\x1d\n" +
 	"\n" +
 	"target_dir\x18\x01 \x01(\tR\ttargetDir\x12.\n" +
-	"\x06header\x18\x02 \x01(\v2\x16.replaydb.BackupHeaderR\x06header\"\xa3\x01\n" +
+	"\x06header\x18\x02 \x01(\v2\x16.replaydb.BackupHeaderR\x06header\"\x8e\x01\n" +
 	"\x0fRestoreResponse\x12&\n" +
-	"\x0fnext_global_seq\x18\x01 \x01(\x04R\rnextGlobalSeq\x12.\n" +
-	"\x13earliest_global_seq\x18\x02 \x01(\x04R\x11earliestGlobalSeq\x12(\n" +
+	"\x0fnext_global_seq\x18\x01 \x01(\x04R\rnextGlobalSeq\x12(\n" +
 	"\x10last_indexed_seq\x18\x03 \x01(\x04R\x0elastIndexedSeq\x12\x0e\n" +
-	"\x02ok\x18\x04 \x01(\bR\x02ok*8\n" +
+	"\x02ok\x18\x04 \x01(\bR\x02okJ\x04\b\x02\x10\x03R\x13earliest_global_seq*8\n" +
 	"\x13ExpectedVersionKind\x12\a\n" +
 	"\x03ANY\x10\x00\x12\r\n" +
 	"\tNO_STREAM\x10\x01\x12\t\n" +
@@ -6600,13 +6399,11 @@ const file_replaydb_proto_rawDesc = "" +
 	"\fDeliveryMode\x12\a\n" +
 	"\x03RAW\x10\x00\x12\v\n" +
 	"\aCE_JSON\x10\x01\x12\f\n" +
-	"\bCE_PROTO\x10\x02*1\n" +
+	"\bCE_PROTO\x10\x02*/\n" +
 	"\n" +
 	"FsyncLevel\x12\n" +
 	"\n" +
-	"\x06ALWAYS\x10\x00\x12\f\n" +
-	"\bPERIODIC\x10\x01\x12\t\n" +
-	"\x05NEVER\x10\x02*8\n" +
+	"\x06ALWAYS\x10\x00\"\x04\b\x01\x10\x02*\bPERIODIC*\x05NEVER*8\n" +
 	"\x10ProjectionStatus\x12\v\n" +
 	"\aRUNNING\x10\x00\x12\v\n" +
 	"\aSTOPPED\x10\x01\x12\n" +
@@ -6661,7 +6458,7 @@ func file_replaydb_proto_rawDescGZIP() []byte {
 }
 
 var file_replaydb_proto_enumTypes = make([]protoimpl.EnumInfo, 8)
-var file_replaydb_proto_msgTypes = make([]protoimpl.MessageInfo, 82)
+var file_replaydb_proto_msgTypes = make([]protoimpl.MessageInfo, 81)
 var file_replaydb_proto_goTypes = []any{
 	(ExpectedVersionKind)(0),           // 0: replaydb.ExpectedVersionKind
 	(ReadDirection)(0),                 // 1: replaydb.ReadDirection
@@ -6694,72 +6491,71 @@ var file_replaydb_proto_goTypes = []any{
 	(*Terminated)(nil),                 // 28: replaydb.Terminated
 	(*SubMessage)(nil),                 // 29: replaydb.SubMessage
 	(*WrongExpectedVersionDetail)(nil), // 30: replaydb.WrongExpectedVersionDetail
-	(*PositionExpiredDetail)(nil),      // 31: replaydb.PositionExpiredDetail
-	(*UniqueViolationDetail)(nil),      // 32: replaydb.UniqueViolationDetail
-	(*ProjectionStatusDetail)(nil),     // 33: replaydb.ProjectionStatusDetail
-	(*AuthErrorDetail)(nil),            // 34: replaydb.AuthErrorDetail
-	(*BackupErrorDetail)(nil),          // 35: replaydb.BackupErrorDetail
-	(*ErrorDetail)(nil),                // 36: replaydb.ErrorDetail
-	(*GetStreamInfoRequest)(nil),       // 37: replaydb.GetStreamInfoRequest
-	(*StreamMetadata)(nil),             // 38: replaydb.StreamMetadata
-	(*StreamInfo)(nil),                 // 39: replaydb.StreamInfo
-	(*SetStreamMetadataRequest)(nil),   // 40: replaydb.SetStreamMetadataRequest
-	(*SubscriptionConfig)(nil),         // 41: replaydb.SubscriptionConfig
-	(*CreateSubscriptionRequest)(nil),  // 42: replaydb.CreateSubscriptionRequest
-	(*UpdateSubscriptionRequest)(nil),  // 43: replaydb.UpdateSubscriptionRequest
-	(*DeleteSubscriptionRequest)(nil),  // 44: replaydb.DeleteSubscriptionRequest
-	(*DeleteSubscriptionResponse)(nil), // 45: replaydb.DeleteSubscriptionResponse
-	(*GetSubscriptionInfoRequest)(nil), // 46: replaydb.GetSubscriptionInfoRequest
-	(*SubscriptionInfo)(nil),           // 47: replaydb.SubscriptionInfo
-	(*ResetSubscriptionRequest)(nil),   // 48: replaydb.ResetSubscriptionRequest
-	(*ReplayDeadLettersRequest)(nil),   // 49: replaydb.ReplayDeadLettersRequest
-	(*ResolveDeadLettersRequest)(nil),  // 50: replaydb.ResolveDeadLettersRequest
-	(*DeadLetterOpResponse)(nil),       // 51: replaydb.DeadLetterOpResponse
-	(*ProjectionLimits)(nil),           // 52: replaydb.ProjectionLimits
-	(*CreateProjectionRequest)(nil),    // 53: replaydb.CreateProjectionRequest
-	(*UpdateProjectionRequest)(nil),    // 54: replaydb.UpdateProjectionRequest
-	(*DeleteProjectionRequest)(nil),    // 55: replaydb.DeleteProjectionRequest
-	(*DeleteProjectionResponse)(nil),   // 56: replaydb.DeleteProjectionResponse
-	(*StartProjectionRequest)(nil),     // 57: replaydb.StartProjectionRequest
-	(*StopProjectionRequest)(nil),      // 58: replaydb.StopProjectionRequest
-	(*ResetProjectionRequest)(nil),     // 59: replaydb.ResetProjectionRequest
-	(*GetProjectionInfoRequest)(nil),   // 60: replaydb.GetProjectionInfoRequest
-	(*ProjectionInfo)(nil),             // 61: replaydb.ProjectionInfo
-	(*GetModelRequest)(nil),            // 62: replaydb.GetModelRequest
-	(*GetModelResponse)(nil),           // 63: replaydb.GetModelResponse
-	(*ScanModelsRequest)(nil),          // 64: replaydb.ScanModelsRequest
-	(*ModelEntry)(nil),                 // 65: replaydb.ModelEntry
-	(*IndexQueryRequest)(nil),          // 66: replaydb.IndexQueryRequest
-	(*WaitForProjectionRequest)(nil),   // 67: replaydb.WaitForProjectionRequest
-	(*WaitForProjectionResponse)(nil),  // 68: replaydb.WaitForProjectionResponse
-	(*SetSnapshotRequest)(nil),         // 69: replaydb.SetSnapshotRequest
-	(*SetSnapshotResponse)(nil),        // 70: replaydb.SetSnapshotResponse
-	(*GetSnapshotRequest)(nil),         // 71: replaydb.GetSnapshotRequest
-	(*SnapshotInfo)(nil),               // 72: replaydb.SnapshotInfo
-	(*DeleteSnapshotRequest)(nil),      // 73: replaydb.DeleteSnapshotRequest
-	(*DeleteSnapshotResponse)(nil),     // 74: replaydb.DeleteSnapshotResponse
-	(*ServerStatsRequest)(nil),         // 75: replaydb.ServerStatsRequest
-	(*ServerStatsResponse)(nil),        // 76: replaydb.ServerStatsResponse
-	(*ListStreamsRequest)(nil),         // 77: replaydb.ListStreamsRequest
-	(*ListStreamsResponse)(nil),        // 78: replaydb.ListStreamsResponse
-	(*BackupRequest)(nil),              // 79: replaydb.BackupRequest
-	(*BackupMessage)(nil),              // 80: replaydb.BackupMessage
-	(*BackupHeader)(nil),               // 81: replaydb.BackupHeader
-	(*BackupFile)(nil),                 // 82: replaydb.BackupFile
-	(*BackupChunk)(nil),                // 83: replaydb.BackupChunk
-	(*RestoreMessage)(nil),             // 84: replaydb.RestoreMessage
-	(*RestoreStart)(nil),               // 85: replaydb.RestoreStart
-	(*RestoreResponse)(nil),            // 86: replaydb.RestoreResponse
-	nil,                                // 87: replaydb.NewEvent.MetadataEntry
-	nil,                                // 88: replaydb.RecordedEvent.MetadataEntry
-	nil,                                // 89: replaydb.CloudEvent.ExtensionsEntry
+	(*UniqueViolationDetail)(nil),      // 31: replaydb.UniqueViolationDetail
+	(*ProjectionStatusDetail)(nil),     // 32: replaydb.ProjectionStatusDetail
+	(*AuthErrorDetail)(nil),            // 33: replaydb.AuthErrorDetail
+	(*BackupErrorDetail)(nil),          // 34: replaydb.BackupErrorDetail
+	(*ErrorDetail)(nil),                // 35: replaydb.ErrorDetail
+	(*GetStreamInfoRequest)(nil),       // 36: replaydb.GetStreamInfoRequest
+	(*StreamMetadata)(nil),             // 37: replaydb.StreamMetadata
+	(*StreamInfo)(nil),                 // 38: replaydb.StreamInfo
+	(*SetStreamMetadataRequest)(nil),   // 39: replaydb.SetStreamMetadataRequest
+	(*SubscriptionConfig)(nil),         // 40: replaydb.SubscriptionConfig
+	(*CreateSubscriptionRequest)(nil),  // 41: replaydb.CreateSubscriptionRequest
+	(*UpdateSubscriptionRequest)(nil),  // 42: replaydb.UpdateSubscriptionRequest
+	(*DeleteSubscriptionRequest)(nil),  // 43: replaydb.DeleteSubscriptionRequest
+	(*DeleteSubscriptionResponse)(nil), // 44: replaydb.DeleteSubscriptionResponse
+	(*GetSubscriptionInfoRequest)(nil), // 45: replaydb.GetSubscriptionInfoRequest
+	(*SubscriptionInfo)(nil),           // 46: replaydb.SubscriptionInfo
+	(*ResetSubscriptionRequest)(nil),   // 47: replaydb.ResetSubscriptionRequest
+	(*ReplayDeadLettersRequest)(nil),   // 48: replaydb.ReplayDeadLettersRequest
+	(*ResolveDeadLettersRequest)(nil),  // 49: replaydb.ResolveDeadLettersRequest
+	(*DeadLetterOpResponse)(nil),       // 50: replaydb.DeadLetterOpResponse
+	(*ProjectionLimits)(nil),           // 51: replaydb.ProjectionLimits
+	(*CreateProjectionRequest)(nil),    // 52: replaydb.CreateProjectionRequest
+	(*UpdateProjectionRequest)(nil),    // 53: replaydb.UpdateProjectionRequest
+	(*DeleteProjectionRequest)(nil),    // 54: replaydb.DeleteProjectionRequest
+	(*DeleteProjectionResponse)(nil),   // 55: replaydb.DeleteProjectionResponse
+	(*StartProjectionRequest)(nil),     // 56: replaydb.StartProjectionRequest
+	(*StopProjectionRequest)(nil),      // 57: replaydb.StopProjectionRequest
+	(*ResetProjectionRequest)(nil),     // 58: replaydb.ResetProjectionRequest
+	(*GetProjectionInfoRequest)(nil),   // 59: replaydb.GetProjectionInfoRequest
+	(*ProjectionInfo)(nil),             // 60: replaydb.ProjectionInfo
+	(*GetModelRequest)(nil),            // 61: replaydb.GetModelRequest
+	(*GetModelResponse)(nil),           // 62: replaydb.GetModelResponse
+	(*ScanModelsRequest)(nil),          // 63: replaydb.ScanModelsRequest
+	(*ModelEntry)(nil),                 // 64: replaydb.ModelEntry
+	(*IndexQueryRequest)(nil),          // 65: replaydb.IndexQueryRequest
+	(*WaitForProjectionRequest)(nil),   // 66: replaydb.WaitForProjectionRequest
+	(*WaitForProjectionResponse)(nil),  // 67: replaydb.WaitForProjectionResponse
+	(*SetSnapshotRequest)(nil),         // 68: replaydb.SetSnapshotRequest
+	(*SetSnapshotResponse)(nil),        // 69: replaydb.SetSnapshotResponse
+	(*GetSnapshotRequest)(nil),         // 70: replaydb.GetSnapshotRequest
+	(*SnapshotInfo)(nil),               // 71: replaydb.SnapshotInfo
+	(*DeleteSnapshotRequest)(nil),      // 72: replaydb.DeleteSnapshotRequest
+	(*DeleteSnapshotResponse)(nil),     // 73: replaydb.DeleteSnapshotResponse
+	(*ServerStatsRequest)(nil),         // 74: replaydb.ServerStatsRequest
+	(*ServerStatsResponse)(nil),        // 75: replaydb.ServerStatsResponse
+	(*ListStreamsRequest)(nil),         // 76: replaydb.ListStreamsRequest
+	(*ListStreamsResponse)(nil),        // 77: replaydb.ListStreamsResponse
+	(*BackupRequest)(nil),              // 78: replaydb.BackupRequest
+	(*BackupMessage)(nil),              // 79: replaydb.BackupMessage
+	(*BackupHeader)(nil),               // 80: replaydb.BackupHeader
+	(*BackupFile)(nil),                 // 81: replaydb.BackupFile
+	(*BackupChunk)(nil),                // 82: replaydb.BackupChunk
+	(*RestoreMessage)(nil),             // 83: replaydb.RestoreMessage
+	(*RestoreStart)(nil),               // 84: replaydb.RestoreStart
+	(*RestoreResponse)(nil),            // 85: replaydb.RestoreResponse
+	nil,                                // 86: replaydb.NewEvent.MetadataEntry
+	nil,                                // 87: replaydb.RecordedEvent.MetadataEntry
+	nil,                                // 88: replaydb.CloudEvent.ExtensionsEntry
 }
 var file_replaydb_proto_depIdxs = []int32{
-	87, // 0: replaydb.NewEvent.metadata:type_name -> replaydb.NewEvent.MetadataEntry
+	86, // 0: replaydb.NewEvent.metadata:type_name -> replaydb.NewEvent.MetadataEntry
 	0,  // 1: replaydb.StreamAppend.expected_kind:type_name -> replaydb.ExpectedVersionKind
 	8,  // 2: replaydb.StreamAppend.events:type_name -> replaydb.NewEvent
 	9,  // 3: replaydb.AppendRequest.appends:type_name -> replaydb.StreamAppend
-	88, // 4: replaydb.RecordedEvent.metadata:type_name -> replaydb.RecordedEvent.MetadataEntry
+	87, // 4: replaydb.RecordedEvent.metadata:type_name -> replaydb.RecordedEvent.MetadataEntry
 	11, // 5: replaydb.AppendResponse.events:type_name -> replaydb.RecordedEvent
 	1,  // 6: replaydb.ReadStreamRequest.direction:type_name -> replaydb.ReadDirection
 	1,  // 7: replaydb.ReadAllRequest.direction:type_name -> replaydb.ReadDirection
@@ -6773,11 +6569,11 @@ var file_replaydb_proto_depIdxs = []int32{
 	17, // 15: replaydb.SubscribeRequest.start:type_name -> replaydb.SubscribeStart
 	18, // 16: replaydb.SubscribeRequest.control:type_name -> replaydb.SubControl
 	4,  // 17: replaydb.GroupConfig.strategy:type_name -> replaydb.DispatchStrategy
-	89, // 18: replaydb.CloudEvent.extensions:type_name -> replaydb.CloudEvent.ExtensionsEntry
+	88, // 18: replaydb.CloudEvent.extensions:type_name -> replaydb.CloudEvent.ExtensionsEntry
 	11, // 19: replaydb.EventBatch.events:type_name -> replaydb.RecordedEvent
 	24, // 20: replaydb.EventBatch.ce_events:type_name -> replaydb.CeEvent
 	22, // 21: replaydb.CeEvent.proto_form:type_name -> replaydb.CloudEvent
-	36, // 22: replaydb.Terminated.detail:type_name -> replaydb.ErrorDetail
+	35, // 22: replaydb.Terminated.detail:type_name -> replaydb.ErrorDetail
 	23, // 23: replaydb.SubMessage.events:type_name -> replaydb.EventBatch
 	25, // 24: replaydb.SubMessage.live_marker:type_name -> replaydb.LiveMarker
 	26, // 25: replaydb.SubMessage.heartbeat:type_name -> replaydb.Heartbeat
@@ -6786,108 +6582,107 @@ var file_replaydb_proto_depIdxs = []int32{
 	0,  // 28: replaydb.WrongExpectedVersionDetail.expected_kind:type_name -> replaydb.ExpectedVersionKind
 	7,  // 29: replaydb.ProjectionStatusDetail.status:type_name -> replaydb.ProjectionStatus
 	30, // 30: replaydb.ErrorDetail.wrong_expected_version:type_name -> replaydb.WrongExpectedVersionDetail
-	31, // 31: replaydb.ErrorDetail.position_expired:type_name -> replaydb.PositionExpiredDetail
-	32, // 32: replaydb.ErrorDetail.unique_violation:type_name -> replaydb.UniqueViolationDetail
-	33, // 33: replaydb.ErrorDetail.projection_status:type_name -> replaydb.ProjectionStatusDetail
-	34, // 34: replaydb.ErrorDetail.auth_error:type_name -> replaydb.AuthErrorDetail
-	35, // 35: replaydb.ErrorDetail.backup_error:type_name -> replaydb.BackupErrorDetail
-	6,  // 36: replaydb.StreamMetadata.fsync:type_name -> replaydb.FsyncLevel
-	38, // 37: replaydb.StreamInfo.metadata:type_name -> replaydb.StreamMetadata
-	38, // 38: replaydb.SetStreamMetadataRequest.metadata:type_name -> replaydb.StreamMetadata
-	2,  // 39: replaydb.SubscriptionConfig.ack_mode:type_name -> replaydb.AckMode
-	16, // 40: replaydb.SubscriptionConfig.filter:type_name -> replaydb.SubscriptionFilter
-	21, // 41: replaydb.SubscriptionConfig.group:type_name -> replaydb.GroupConfig
-	5,  // 42: replaydb.SubscriptionConfig.delivery:type_name -> replaydb.DeliveryMode
-	41, // 43: replaydb.CreateSubscriptionRequest.config:type_name -> replaydb.SubscriptionConfig
-	2,  // 44: replaydb.UpdateSubscriptionRequest.ack_mode:type_name -> replaydb.AckMode
-	16, // 45: replaydb.UpdateSubscriptionRequest.filter:type_name -> replaydb.SubscriptionFilter
-	21, // 46: replaydb.UpdateSubscriptionRequest.group:type_name -> replaydb.GroupConfig
-	5,  // 47: replaydb.UpdateSubscriptionRequest.delivery:type_name -> replaydb.DeliveryMode
-	2,  // 48: replaydb.SubscriptionInfo.ack_mode:type_name -> replaydb.AckMode
-	16, // 49: replaydb.SubscriptionInfo.filter:type_name -> replaydb.SubscriptionFilter
-	21, // 50: replaydb.SubscriptionInfo.group:type_name -> replaydb.GroupConfig
-	5,  // 51: replaydb.SubscriptionInfo.delivery:type_name -> replaydb.DeliveryMode
-	16, // 52: replaydb.CreateProjectionRequest.filter:type_name -> replaydb.SubscriptionFilter
-	52, // 53: replaydb.CreateProjectionRequest.limits:type_name -> replaydb.ProjectionLimits
-	16, // 54: replaydb.UpdateProjectionRequest.filter:type_name -> replaydb.SubscriptionFilter
-	52, // 55: replaydb.UpdateProjectionRequest.limits:type_name -> replaydb.ProjectionLimits
-	7,  // 56: replaydb.ProjectionInfo.status:type_name -> replaydb.ProjectionStatus
-	16, // 57: replaydb.ProjectionInfo.filter:type_name -> replaydb.SubscriptionFilter
-	52, // 58: replaydb.ProjectionInfo.limits:type_name -> replaydb.ProjectionLimits
-	39, // 59: replaydb.ListStreamsResponse.streams:type_name -> replaydb.StreamInfo
-	81, // 60: replaydb.BackupMessage.header:type_name -> replaydb.BackupHeader
-	83, // 61: replaydb.BackupMessage.chunk:type_name -> replaydb.BackupChunk
-	82, // 62: replaydb.BackupHeader.files:type_name -> replaydb.BackupFile
-	85, // 63: replaydb.RestoreMessage.start:type_name -> replaydb.RestoreStart
-	83, // 64: replaydb.RestoreMessage.chunk:type_name -> replaydb.BackupChunk
-	81, // 65: replaydb.RestoreStart.header:type_name -> replaydb.BackupHeader
-	10, // 66: replaydb.ReplayDB.Append:input_type -> replaydb.AppendRequest
-	13, // 67: replaydb.ReplayDB.ReadStream:input_type -> replaydb.ReadStreamRequest
-	14, // 68: replaydb.ReplayDB.ReadAll:input_type -> replaydb.ReadAllRequest
-	20, // 69: replaydb.ReplayDB.Subscribe:input_type -> replaydb.SubscribeRequest
-	37, // 70: replaydb.ReplayDB.GetStreamInfo:input_type -> replaydb.GetStreamInfoRequest
-	40, // 71: replaydb.ReplayDB.SetStreamMetadata:input_type -> replaydb.SetStreamMetadataRequest
-	42, // 72: replaydb.ReplayDB.CreateSubscription:input_type -> replaydb.CreateSubscriptionRequest
-	43, // 73: replaydb.ReplayDB.UpdateSubscription:input_type -> replaydb.UpdateSubscriptionRequest
-	44, // 74: replaydb.ReplayDB.DeleteSubscription:input_type -> replaydb.DeleteSubscriptionRequest
-	46, // 75: replaydb.ReplayDB.GetSubscriptionInfo:input_type -> replaydb.GetSubscriptionInfoRequest
-	48, // 76: replaydb.ReplayDB.ResetSubscription:input_type -> replaydb.ResetSubscriptionRequest
-	49, // 77: replaydb.ReplayDB.ReplayDeadLetters:input_type -> replaydb.ReplayDeadLettersRequest
-	50, // 78: replaydb.ReplayDB.ResolveDeadLetters:input_type -> replaydb.ResolveDeadLettersRequest
-	53, // 79: replaydb.ReplayDB.CreateProjection:input_type -> replaydb.CreateProjectionRequest
-	54, // 80: replaydb.ReplayDB.UpdateProjection:input_type -> replaydb.UpdateProjectionRequest
-	55, // 81: replaydb.ReplayDB.DeleteProjection:input_type -> replaydb.DeleteProjectionRequest
-	57, // 82: replaydb.ReplayDB.StartProjection:input_type -> replaydb.StartProjectionRequest
-	58, // 83: replaydb.ReplayDB.StopProjection:input_type -> replaydb.StopProjectionRequest
-	59, // 84: replaydb.ReplayDB.ResetProjection:input_type -> replaydb.ResetProjectionRequest
-	60, // 85: replaydb.ReplayDB.GetProjectionInfo:input_type -> replaydb.GetProjectionInfoRequest
-	62, // 86: replaydb.ReplayDB.GetModel:input_type -> replaydb.GetModelRequest
-	64, // 87: replaydb.ReplayDB.ScanModels:input_type -> replaydb.ScanModelsRequest
-	66, // 88: replaydb.ReplayDB.IndexQuery:input_type -> replaydb.IndexQueryRequest
-	67, // 89: replaydb.ReplayDB.WaitForProjection:input_type -> replaydb.WaitForProjectionRequest
-	69, // 90: replaydb.ReplayDB.SetSnapshot:input_type -> replaydb.SetSnapshotRequest
-	71, // 91: replaydb.ReplayDB.GetSnapshot:input_type -> replaydb.GetSnapshotRequest
-	73, // 92: replaydb.ReplayDB.DeleteSnapshot:input_type -> replaydb.DeleteSnapshotRequest
-	75, // 93: replaydb.ReplayDB.ServerStats:input_type -> replaydb.ServerStatsRequest
-	77, // 94: replaydb.ReplayDB.ListStreams:input_type -> replaydb.ListStreamsRequest
-	79, // 95: replaydb.ReplayDB.Backup:input_type -> replaydb.BackupRequest
-	84, // 96: replaydb.ReplayDB.Restore:input_type -> replaydb.RestoreMessage
-	12, // 97: replaydb.ReplayDB.Append:output_type -> replaydb.AppendResponse
-	15, // 98: replaydb.ReplayDB.ReadStream:output_type -> replaydb.ReadResult
-	15, // 99: replaydb.ReplayDB.ReadAll:output_type -> replaydb.ReadResult
-	29, // 100: replaydb.ReplayDB.Subscribe:output_type -> replaydb.SubMessage
-	39, // 101: replaydb.ReplayDB.GetStreamInfo:output_type -> replaydb.StreamInfo
-	39, // 102: replaydb.ReplayDB.SetStreamMetadata:output_type -> replaydb.StreamInfo
-	47, // 103: replaydb.ReplayDB.CreateSubscription:output_type -> replaydb.SubscriptionInfo
-	47, // 104: replaydb.ReplayDB.UpdateSubscription:output_type -> replaydb.SubscriptionInfo
-	45, // 105: replaydb.ReplayDB.DeleteSubscription:output_type -> replaydb.DeleteSubscriptionResponse
-	47, // 106: replaydb.ReplayDB.GetSubscriptionInfo:output_type -> replaydb.SubscriptionInfo
-	47, // 107: replaydb.ReplayDB.ResetSubscription:output_type -> replaydb.SubscriptionInfo
-	51, // 108: replaydb.ReplayDB.ReplayDeadLetters:output_type -> replaydb.DeadLetterOpResponse
-	51, // 109: replaydb.ReplayDB.ResolveDeadLetters:output_type -> replaydb.DeadLetterOpResponse
-	61, // 110: replaydb.ReplayDB.CreateProjection:output_type -> replaydb.ProjectionInfo
-	61, // 111: replaydb.ReplayDB.UpdateProjection:output_type -> replaydb.ProjectionInfo
-	56, // 112: replaydb.ReplayDB.DeleteProjection:output_type -> replaydb.DeleteProjectionResponse
-	61, // 113: replaydb.ReplayDB.StartProjection:output_type -> replaydb.ProjectionInfo
-	61, // 114: replaydb.ReplayDB.StopProjection:output_type -> replaydb.ProjectionInfo
-	61, // 115: replaydb.ReplayDB.ResetProjection:output_type -> replaydb.ProjectionInfo
-	61, // 116: replaydb.ReplayDB.GetProjectionInfo:output_type -> replaydb.ProjectionInfo
-	63, // 117: replaydb.ReplayDB.GetModel:output_type -> replaydb.GetModelResponse
-	65, // 118: replaydb.ReplayDB.ScanModels:output_type -> replaydb.ModelEntry
-	65, // 119: replaydb.ReplayDB.IndexQuery:output_type -> replaydb.ModelEntry
-	68, // 120: replaydb.ReplayDB.WaitForProjection:output_type -> replaydb.WaitForProjectionResponse
-	70, // 121: replaydb.ReplayDB.SetSnapshot:output_type -> replaydb.SetSnapshotResponse
-	72, // 122: replaydb.ReplayDB.GetSnapshot:output_type -> replaydb.SnapshotInfo
-	74, // 123: replaydb.ReplayDB.DeleteSnapshot:output_type -> replaydb.DeleteSnapshotResponse
-	76, // 124: replaydb.ReplayDB.ServerStats:output_type -> replaydb.ServerStatsResponse
-	78, // 125: replaydb.ReplayDB.ListStreams:output_type -> replaydb.ListStreamsResponse
-	80, // 126: replaydb.ReplayDB.Backup:output_type -> replaydb.BackupMessage
-	86, // 127: replaydb.ReplayDB.Restore:output_type -> replaydb.RestoreResponse
-	97, // [97:128] is the sub-list for method output_type
-	66, // [66:97] is the sub-list for method input_type
-	66, // [66:66] is the sub-list for extension type_name
-	66, // [66:66] is the sub-list for extension extendee
-	0,  // [0:66] is the sub-list for field type_name
+	31, // 31: replaydb.ErrorDetail.unique_violation:type_name -> replaydb.UniqueViolationDetail
+	32, // 32: replaydb.ErrorDetail.projection_status:type_name -> replaydb.ProjectionStatusDetail
+	33, // 33: replaydb.ErrorDetail.auth_error:type_name -> replaydb.AuthErrorDetail
+	34, // 34: replaydb.ErrorDetail.backup_error:type_name -> replaydb.BackupErrorDetail
+	6,  // 35: replaydb.StreamMetadata.fsync:type_name -> replaydb.FsyncLevel
+	37, // 36: replaydb.StreamInfo.metadata:type_name -> replaydb.StreamMetadata
+	37, // 37: replaydb.SetStreamMetadataRequest.metadata:type_name -> replaydb.StreamMetadata
+	2,  // 38: replaydb.SubscriptionConfig.ack_mode:type_name -> replaydb.AckMode
+	16, // 39: replaydb.SubscriptionConfig.filter:type_name -> replaydb.SubscriptionFilter
+	21, // 40: replaydb.SubscriptionConfig.group:type_name -> replaydb.GroupConfig
+	5,  // 41: replaydb.SubscriptionConfig.delivery:type_name -> replaydb.DeliveryMode
+	40, // 42: replaydb.CreateSubscriptionRequest.config:type_name -> replaydb.SubscriptionConfig
+	2,  // 43: replaydb.UpdateSubscriptionRequest.ack_mode:type_name -> replaydb.AckMode
+	16, // 44: replaydb.UpdateSubscriptionRequest.filter:type_name -> replaydb.SubscriptionFilter
+	21, // 45: replaydb.UpdateSubscriptionRequest.group:type_name -> replaydb.GroupConfig
+	5,  // 46: replaydb.UpdateSubscriptionRequest.delivery:type_name -> replaydb.DeliveryMode
+	2,  // 47: replaydb.SubscriptionInfo.ack_mode:type_name -> replaydb.AckMode
+	16, // 48: replaydb.SubscriptionInfo.filter:type_name -> replaydb.SubscriptionFilter
+	21, // 49: replaydb.SubscriptionInfo.group:type_name -> replaydb.GroupConfig
+	5,  // 50: replaydb.SubscriptionInfo.delivery:type_name -> replaydb.DeliveryMode
+	16, // 51: replaydb.CreateProjectionRequest.filter:type_name -> replaydb.SubscriptionFilter
+	51, // 52: replaydb.CreateProjectionRequest.limits:type_name -> replaydb.ProjectionLimits
+	16, // 53: replaydb.UpdateProjectionRequest.filter:type_name -> replaydb.SubscriptionFilter
+	51, // 54: replaydb.UpdateProjectionRequest.limits:type_name -> replaydb.ProjectionLimits
+	7,  // 55: replaydb.ProjectionInfo.status:type_name -> replaydb.ProjectionStatus
+	16, // 56: replaydb.ProjectionInfo.filter:type_name -> replaydb.SubscriptionFilter
+	51, // 57: replaydb.ProjectionInfo.limits:type_name -> replaydb.ProjectionLimits
+	38, // 58: replaydb.ListStreamsResponse.streams:type_name -> replaydb.StreamInfo
+	80, // 59: replaydb.BackupMessage.header:type_name -> replaydb.BackupHeader
+	82, // 60: replaydb.BackupMessage.chunk:type_name -> replaydb.BackupChunk
+	81, // 61: replaydb.BackupHeader.files:type_name -> replaydb.BackupFile
+	84, // 62: replaydb.RestoreMessage.start:type_name -> replaydb.RestoreStart
+	82, // 63: replaydb.RestoreMessage.chunk:type_name -> replaydb.BackupChunk
+	80, // 64: replaydb.RestoreStart.header:type_name -> replaydb.BackupHeader
+	10, // 65: replaydb.ReplayDB.Append:input_type -> replaydb.AppendRequest
+	13, // 66: replaydb.ReplayDB.ReadStream:input_type -> replaydb.ReadStreamRequest
+	14, // 67: replaydb.ReplayDB.ReadAll:input_type -> replaydb.ReadAllRequest
+	20, // 68: replaydb.ReplayDB.Subscribe:input_type -> replaydb.SubscribeRequest
+	36, // 69: replaydb.ReplayDB.GetStreamInfo:input_type -> replaydb.GetStreamInfoRequest
+	39, // 70: replaydb.ReplayDB.SetStreamMetadata:input_type -> replaydb.SetStreamMetadataRequest
+	41, // 71: replaydb.ReplayDB.CreateSubscription:input_type -> replaydb.CreateSubscriptionRequest
+	42, // 72: replaydb.ReplayDB.UpdateSubscription:input_type -> replaydb.UpdateSubscriptionRequest
+	43, // 73: replaydb.ReplayDB.DeleteSubscription:input_type -> replaydb.DeleteSubscriptionRequest
+	45, // 74: replaydb.ReplayDB.GetSubscriptionInfo:input_type -> replaydb.GetSubscriptionInfoRequest
+	47, // 75: replaydb.ReplayDB.ResetSubscription:input_type -> replaydb.ResetSubscriptionRequest
+	48, // 76: replaydb.ReplayDB.ReplayDeadLetters:input_type -> replaydb.ReplayDeadLettersRequest
+	49, // 77: replaydb.ReplayDB.ResolveDeadLetters:input_type -> replaydb.ResolveDeadLettersRequest
+	52, // 78: replaydb.ReplayDB.CreateProjection:input_type -> replaydb.CreateProjectionRequest
+	53, // 79: replaydb.ReplayDB.UpdateProjection:input_type -> replaydb.UpdateProjectionRequest
+	54, // 80: replaydb.ReplayDB.DeleteProjection:input_type -> replaydb.DeleteProjectionRequest
+	56, // 81: replaydb.ReplayDB.StartProjection:input_type -> replaydb.StartProjectionRequest
+	57, // 82: replaydb.ReplayDB.StopProjection:input_type -> replaydb.StopProjectionRequest
+	58, // 83: replaydb.ReplayDB.ResetProjection:input_type -> replaydb.ResetProjectionRequest
+	59, // 84: replaydb.ReplayDB.GetProjectionInfo:input_type -> replaydb.GetProjectionInfoRequest
+	61, // 85: replaydb.ReplayDB.GetModel:input_type -> replaydb.GetModelRequest
+	63, // 86: replaydb.ReplayDB.ScanModels:input_type -> replaydb.ScanModelsRequest
+	65, // 87: replaydb.ReplayDB.IndexQuery:input_type -> replaydb.IndexQueryRequest
+	66, // 88: replaydb.ReplayDB.WaitForProjection:input_type -> replaydb.WaitForProjectionRequest
+	68, // 89: replaydb.ReplayDB.SetSnapshot:input_type -> replaydb.SetSnapshotRequest
+	70, // 90: replaydb.ReplayDB.GetSnapshot:input_type -> replaydb.GetSnapshotRequest
+	72, // 91: replaydb.ReplayDB.DeleteSnapshot:input_type -> replaydb.DeleteSnapshotRequest
+	74, // 92: replaydb.ReplayDB.ServerStats:input_type -> replaydb.ServerStatsRequest
+	76, // 93: replaydb.ReplayDB.ListStreams:input_type -> replaydb.ListStreamsRequest
+	78, // 94: replaydb.ReplayDB.Backup:input_type -> replaydb.BackupRequest
+	83, // 95: replaydb.ReplayDB.Restore:input_type -> replaydb.RestoreMessage
+	12, // 96: replaydb.ReplayDB.Append:output_type -> replaydb.AppendResponse
+	15, // 97: replaydb.ReplayDB.ReadStream:output_type -> replaydb.ReadResult
+	15, // 98: replaydb.ReplayDB.ReadAll:output_type -> replaydb.ReadResult
+	29, // 99: replaydb.ReplayDB.Subscribe:output_type -> replaydb.SubMessage
+	38, // 100: replaydb.ReplayDB.GetStreamInfo:output_type -> replaydb.StreamInfo
+	38, // 101: replaydb.ReplayDB.SetStreamMetadata:output_type -> replaydb.StreamInfo
+	46, // 102: replaydb.ReplayDB.CreateSubscription:output_type -> replaydb.SubscriptionInfo
+	46, // 103: replaydb.ReplayDB.UpdateSubscription:output_type -> replaydb.SubscriptionInfo
+	44, // 104: replaydb.ReplayDB.DeleteSubscription:output_type -> replaydb.DeleteSubscriptionResponse
+	46, // 105: replaydb.ReplayDB.GetSubscriptionInfo:output_type -> replaydb.SubscriptionInfo
+	46, // 106: replaydb.ReplayDB.ResetSubscription:output_type -> replaydb.SubscriptionInfo
+	50, // 107: replaydb.ReplayDB.ReplayDeadLetters:output_type -> replaydb.DeadLetterOpResponse
+	50, // 108: replaydb.ReplayDB.ResolveDeadLetters:output_type -> replaydb.DeadLetterOpResponse
+	60, // 109: replaydb.ReplayDB.CreateProjection:output_type -> replaydb.ProjectionInfo
+	60, // 110: replaydb.ReplayDB.UpdateProjection:output_type -> replaydb.ProjectionInfo
+	55, // 111: replaydb.ReplayDB.DeleteProjection:output_type -> replaydb.DeleteProjectionResponse
+	60, // 112: replaydb.ReplayDB.StartProjection:output_type -> replaydb.ProjectionInfo
+	60, // 113: replaydb.ReplayDB.StopProjection:output_type -> replaydb.ProjectionInfo
+	60, // 114: replaydb.ReplayDB.ResetProjection:output_type -> replaydb.ProjectionInfo
+	60, // 115: replaydb.ReplayDB.GetProjectionInfo:output_type -> replaydb.ProjectionInfo
+	62, // 116: replaydb.ReplayDB.GetModel:output_type -> replaydb.GetModelResponse
+	64, // 117: replaydb.ReplayDB.ScanModels:output_type -> replaydb.ModelEntry
+	64, // 118: replaydb.ReplayDB.IndexQuery:output_type -> replaydb.ModelEntry
+	67, // 119: replaydb.ReplayDB.WaitForProjection:output_type -> replaydb.WaitForProjectionResponse
+	69, // 120: replaydb.ReplayDB.SetSnapshot:output_type -> replaydb.SetSnapshotResponse
+	71, // 121: replaydb.ReplayDB.GetSnapshot:output_type -> replaydb.SnapshotInfo
+	73, // 122: replaydb.ReplayDB.DeleteSnapshot:output_type -> replaydb.DeleteSnapshotResponse
+	75, // 123: replaydb.ReplayDB.ServerStats:output_type -> replaydb.ServerStatsResponse
+	77, // 124: replaydb.ReplayDB.ListStreams:output_type -> replaydb.ListStreamsResponse
+	79, // 125: replaydb.ReplayDB.Backup:output_type -> replaydb.BackupMessage
+	85, // 126: replaydb.ReplayDB.Restore:output_type -> replaydb.RestoreResponse
+	96, // [96:127] is the sub-list for method output_type
+	65, // [65:96] is the sub-list for method input_type
+	65, // [65:65] is the sub-list for extension type_name
+	65, // [65:65] is the sub-list for extension extendee
+	0,  // [0:65] is the sub-list for field type_name
 }
 
 func init() { file_replaydb_proto_init() }
@@ -6916,24 +6711,22 @@ func file_replaydb_proto_init() {
 		(*SubMessage_CheckpointConfirmed)(nil),
 		(*SubMessage_Terminated)(nil),
 	}
-	file_replaydb_proto_msgTypes[28].OneofWrappers = []any{
+	file_replaydb_proto_msgTypes[27].OneofWrappers = []any{
 		(*ErrorDetail_WrongExpectedVersion)(nil),
-		(*ErrorDetail_PositionExpired)(nil),
 		(*ErrorDetail_UniqueViolation)(nil),
 		(*ErrorDetail_ProjectionStatus)(nil),
 		(*ErrorDetail_AuthError)(nil),
 		(*ErrorDetail_BackupError)(nil),
 	}
-	file_replaydb_proto_msgTypes[30].OneofWrappers = []any{}
-	file_replaydb_proto_msgTypes[33].OneofWrappers = []any{}
-	file_replaydb_proto_msgTypes[35].OneofWrappers = []any{}
-	file_replaydb_proto_msgTypes[39].OneofWrappers = []any{}
-	file_replaydb_proto_msgTypes[46].OneofWrappers = []any{}
-	file_replaydb_proto_msgTypes[72].OneofWrappers = []any{
+	file_replaydb_proto_msgTypes[32].OneofWrappers = []any{}
+	file_replaydb_proto_msgTypes[34].OneofWrappers = []any{}
+	file_replaydb_proto_msgTypes[38].OneofWrappers = []any{}
+	file_replaydb_proto_msgTypes[45].OneofWrappers = []any{}
+	file_replaydb_proto_msgTypes[71].OneofWrappers = []any{
 		(*BackupMessage_Header)(nil),
 		(*BackupMessage_Chunk)(nil),
 	}
-	file_replaydb_proto_msgTypes[76].OneofWrappers = []any{
+	file_replaydb_proto_msgTypes[75].OneofWrappers = []any{
 		(*RestoreMessage_Start)(nil),
 		(*RestoreMessage_Chunk)(nil),
 	}
@@ -6943,7 +6736,7 @@ func file_replaydb_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_replaydb_proto_rawDesc), len(file_replaydb_proto_rawDesc)),
 			NumEnums:      8,
-			NumMessages:   82,
+			NumMessages:   81,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
