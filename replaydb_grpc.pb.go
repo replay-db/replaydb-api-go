@@ -70,6 +70,10 @@ const (
 	ReplayDB_ListStreams_FullMethodName         = "/replaydb.ReplayDB/ListStreams"
 	ReplayDB_Backup_FullMethodName              = "/replaydb.ReplayDB/Backup"
 	ReplayDB_Restore_FullMethodName             = "/replaydb.ReplayDB/Restore"
+	ReplayDB_PutSecret_FullMethodName           = "/replaydb.ReplayDB/PutSecret"
+	ReplayDB_GetSecret_FullMethodName           = "/replaydb.ReplayDB/GetSecret"
+	ReplayDB_EraseSecret_FullMethodName         = "/replaydb.ReplayDB/EraseSecret"
+	ReplayDB_EraseSubject_FullMethodName        = "/replaydb.ReplayDB/EraseSubject"
 )
 
 // ReplayDBClient is the client API for ReplayDB service.
@@ -131,9 +135,17 @@ type ReplayDBClient interface {
 	// Zustand (STOPPED/FAILED) erlaubt, sonst FailedPrecondition (M3.6.6);
 	// unbekannter Name → NotFound.
 	CreateProjection(ctx context.Context, in *CreateProjectionRequest, opts ...grpc.CallOption) (*ProjectionInfo, error)
-	// Ändert Modul/Filter/Limits einer inaktiven Projektion (None = Feld
+	// Ändert Modul/Filter/Limits einer Projektion (None = Feld
 	// unverändert); start_seq ist nicht änderbar — die Position ändert
-	// ResetProjection.
+	// ResetProjection. Blue/Green (M3.7): läuft in JEDEM Zustand als
+	// Hintergrund-Rebuild in einem eigenen Schatten-Namensraum — die
+	// aktive Projektion bleibt lesbar und schreibt weiter; der Server
+	// schaltet atomar um, sobald der Schatten am Log-Head ist (beide
+	// aktuell). Schlägt der Schatten fehl, bleibt die alte Konfiguration
+	// aktiv (update_error meldet den Grund). Während des Updates sind
+	// Start/Stop/Delete/Reset und ein weiteres Update mit
+	// FailedPrecondition abgelehnt; der Stand ist über
+	// ProjectionInfo.update_in_progress/update_error sichtbar.
 	UpdateProjection(ctx context.Context, in *UpdateProjectionRequest, opts ...grpc.CallOption) (*ProjectionInfo, error)
 	// Entfernt Konfiguration UND Read-Model-Staat (State, Index, Checkpoint
 	// samt WASM-Modul-Datei); nur wenn inaktiv. Idempotent: unbekannter
@@ -212,6 +224,24 @@ type ReplayDBClient interface {
 	// Verzeichnis (sonst FailedPrecondition + backup_error). Ein laufender
 	// Restore blockiert neue Backup-Sessions. Rolle: admin (M4.4).
 	Restore(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[RestoreMessage, RestoreResponse], error)
+	// Legt ein Secret an (secret_id leer → neue UUID, version = 1) oder
+	// aktualisiert es (gesetzte secret_id → version + 1, subject muss
+	// übereinstimmen). Antwort: vergebene (secret_id, version) für die
+	// Referenz im folgenden Append (Put-vor-Append, Konzept Abschnitt 5A).
+	PutSecret(ctx context.Context, in *PutSecretRequest, opts ...grpc.CallOption) (*PutSecretResponse, error)
+	// Löst eine Referenz auf: Klartext nur gegen Authz + Audit-Log.
+	// Unbekannt → NotFound; gelöscht → FailedPrecondition + secret_error
+	// ("erased"). Rolle: writer.
+	GetSecret(ctx context.Context, in *GetSecretRequest, opts ...grpc.CallOption) (*GetSecretResponse, error)
+	// Löscht eine einzelne Secret-Version (Tombstone im Vault-Log);
+	// Auflösung liefert danach "erased". Der verschlüsselte Wert bleibt
+	// physisch liegen (nur Subject-Erase zerstört den Schlüssel).
+	// Rolle: admin.
+	EraseSecret(ctx context.Context, in *EraseSecretRequest, opts ...grpc.CallOption) (*EraseSecretResponse, error)
+	// Crypto-Shredding (DSGVO Art. 17): zerstört den Subject-Schlüssel —
+	// ALLE Secrets des Subjects werden unlesbar, auch in alten Backups.
+	// Antwort: Anzahl betroffener Secret-Versionen. Rolle: admin.
+	EraseSubject(ctx context.Context, in *EraseSubjectRequest, opts ...grpc.CallOption) (*EraseSubjectResponse, error)
 }
 
 type replayDBClient struct {
@@ -583,6 +613,46 @@ func (c *replayDBClient) Restore(ctx context.Context, opts ...grpc.CallOption) (
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type ReplayDB_RestoreClient = grpc.ClientStreamingClient[RestoreMessage, RestoreResponse]
 
+func (c *replayDBClient) PutSecret(ctx context.Context, in *PutSecretRequest, opts ...grpc.CallOption) (*PutSecretResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PutSecretResponse)
+	err := c.cc.Invoke(ctx, ReplayDB_PutSecret_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *replayDBClient) GetSecret(ctx context.Context, in *GetSecretRequest, opts ...grpc.CallOption) (*GetSecretResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetSecretResponse)
+	err := c.cc.Invoke(ctx, ReplayDB_GetSecret_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *replayDBClient) EraseSecret(ctx context.Context, in *EraseSecretRequest, opts ...grpc.CallOption) (*EraseSecretResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EraseSecretResponse)
+	err := c.cc.Invoke(ctx, ReplayDB_EraseSecret_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *replayDBClient) EraseSubject(ctx context.Context, in *EraseSubjectRequest, opts ...grpc.CallOption) (*EraseSubjectResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EraseSubjectResponse)
+	err := c.cc.Invoke(ctx, ReplayDB_EraseSubject_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ReplayDBServer is the server API for ReplayDB service.
 // All implementations must embed UnimplementedReplayDBServer
 // for forward compatibility.
@@ -642,9 +712,17 @@ type ReplayDBServer interface {
 	// Zustand (STOPPED/FAILED) erlaubt, sonst FailedPrecondition (M3.6.6);
 	// unbekannter Name → NotFound.
 	CreateProjection(context.Context, *CreateProjectionRequest) (*ProjectionInfo, error)
-	// Ändert Modul/Filter/Limits einer inaktiven Projektion (None = Feld
+	// Ändert Modul/Filter/Limits einer Projektion (None = Feld
 	// unverändert); start_seq ist nicht änderbar — die Position ändert
-	// ResetProjection.
+	// ResetProjection. Blue/Green (M3.7): läuft in JEDEM Zustand als
+	// Hintergrund-Rebuild in einem eigenen Schatten-Namensraum — die
+	// aktive Projektion bleibt lesbar und schreibt weiter; der Server
+	// schaltet atomar um, sobald der Schatten am Log-Head ist (beide
+	// aktuell). Schlägt der Schatten fehl, bleibt die alte Konfiguration
+	// aktiv (update_error meldet den Grund). Während des Updates sind
+	// Start/Stop/Delete/Reset und ein weiteres Update mit
+	// FailedPrecondition abgelehnt; der Stand ist über
+	// ProjectionInfo.update_in_progress/update_error sichtbar.
 	UpdateProjection(context.Context, *UpdateProjectionRequest) (*ProjectionInfo, error)
 	// Entfernt Konfiguration UND Read-Model-Staat (State, Index, Checkpoint
 	// samt WASM-Modul-Datei); nur wenn inaktiv. Idempotent: unbekannter
@@ -723,6 +801,24 @@ type ReplayDBServer interface {
 	// Verzeichnis (sonst FailedPrecondition + backup_error). Ein laufender
 	// Restore blockiert neue Backup-Sessions. Rolle: admin (M4.4).
 	Restore(grpc.ClientStreamingServer[RestoreMessage, RestoreResponse]) error
+	// Legt ein Secret an (secret_id leer → neue UUID, version = 1) oder
+	// aktualisiert es (gesetzte secret_id → version + 1, subject muss
+	// übereinstimmen). Antwort: vergebene (secret_id, version) für die
+	// Referenz im folgenden Append (Put-vor-Append, Konzept Abschnitt 5A).
+	PutSecret(context.Context, *PutSecretRequest) (*PutSecretResponse, error)
+	// Löst eine Referenz auf: Klartext nur gegen Authz + Audit-Log.
+	// Unbekannt → NotFound; gelöscht → FailedPrecondition + secret_error
+	// ("erased"). Rolle: writer.
+	GetSecret(context.Context, *GetSecretRequest) (*GetSecretResponse, error)
+	// Löscht eine einzelne Secret-Version (Tombstone im Vault-Log);
+	// Auflösung liefert danach "erased". Der verschlüsselte Wert bleibt
+	// physisch liegen (nur Subject-Erase zerstört den Schlüssel).
+	// Rolle: admin.
+	EraseSecret(context.Context, *EraseSecretRequest) (*EraseSecretResponse, error)
+	// Crypto-Shredding (DSGVO Art. 17): zerstört den Subject-Schlüssel —
+	// ALLE Secrets des Subjects werden unlesbar, auch in alten Backups.
+	// Antwort: Anzahl betroffener Secret-Versionen. Rolle: admin.
+	EraseSubject(context.Context, *EraseSubjectRequest) (*EraseSubjectResponse, error)
 	mustEmbedUnimplementedReplayDBServer()
 }
 
@@ -825,6 +921,18 @@ func (UnimplementedReplayDBServer) Backup(*BackupRequest, grpc.ServerStreamingSe
 }
 func (UnimplementedReplayDBServer) Restore(grpc.ClientStreamingServer[RestoreMessage, RestoreResponse]) error {
 	return status.Error(codes.Unimplemented, "method Restore not implemented")
+}
+func (UnimplementedReplayDBServer) PutSecret(context.Context, *PutSecretRequest) (*PutSecretResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PutSecret not implemented")
+}
+func (UnimplementedReplayDBServer) GetSecret(context.Context, *GetSecretRequest) (*GetSecretResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetSecret not implemented")
+}
+func (UnimplementedReplayDBServer) EraseSecret(context.Context, *EraseSecretRequest) (*EraseSecretResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method EraseSecret not implemented")
+}
+func (UnimplementedReplayDBServer) EraseSubject(context.Context, *EraseSubjectRequest) (*EraseSubjectResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method EraseSubject not implemented")
 }
 func (UnimplementedReplayDBServer) mustEmbedUnimplementedReplayDBServer() {}
 func (UnimplementedReplayDBServer) testEmbeddedByValue()                  {}
@@ -1348,6 +1456,78 @@ func _ReplayDB_Restore_Handler(srv interface{}, stream grpc.ServerStream) error 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type ReplayDB_RestoreServer = grpc.ClientStreamingServer[RestoreMessage, RestoreResponse]
 
+func _ReplayDB_PutSecret_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PutSecretRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ReplayDBServer).PutSecret(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ReplayDB_PutSecret_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ReplayDBServer).PutSecret(ctx, req.(*PutSecretRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ReplayDB_GetSecret_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetSecretRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ReplayDBServer).GetSecret(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ReplayDB_GetSecret_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ReplayDBServer).GetSecret(ctx, req.(*GetSecretRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ReplayDB_EraseSecret_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EraseSecretRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ReplayDBServer).EraseSecret(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ReplayDB_EraseSecret_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ReplayDBServer).EraseSecret(ctx, req.(*EraseSecretRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ReplayDB_EraseSubject_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EraseSubjectRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ReplayDBServer).EraseSubject(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ReplayDB_EraseSubject_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ReplayDBServer).EraseSubject(ctx, req.(*EraseSubjectRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ReplayDB_ServiceDesc is the grpc.ServiceDesc for ReplayDB service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -1450,6 +1630,22 @@ var ReplayDB_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListStreams",
 			Handler:    _ReplayDB_ListStreams_Handler,
+		},
+		{
+			MethodName: "PutSecret",
+			Handler:    _ReplayDB_PutSecret_Handler,
+		},
+		{
+			MethodName: "GetSecret",
+			Handler:    _ReplayDB_GetSecret_Handler,
+		},
+		{
+			MethodName: "EraseSecret",
+			Handler:    _ReplayDB_EraseSecret_Handler,
+		},
+		{
+			MethodName: "EraseSubject",
+			Handler:    _ReplayDB_EraseSubject_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

@@ -84,9 +84,17 @@ service ReplayDB {
   // Zustand (STOPPED/FAILED) erlaubt, sonst FailedPrecondition (M3.6.6);
   // unbekannter Name → NotFound.
   rpc CreateProjection(CreateProjectionRequest) returns (ProjectionInfo);
-  // Ändert Modul/Filter/Limits einer inaktiven Projektion (None = Feld
+  // Ändert Modul/Filter/Limits einer Projektion (None = Feld
   // unverändert); start_seq ist nicht änderbar — die Position ändert
-  // ResetProjection.
+  // ResetProjection. Blue/Green (M3.7): läuft in JEDEM Zustand als
+  // Hintergrund-Rebuild in einem eigenen Schatten-Namensraum — die
+  // aktive Projektion bleibt lesbar und schreibt weiter; der Server
+  // schaltet atomar um, sobald der Schatten am Log-Head ist (beide
+  // aktuell). Schlägt der Schatten fehl, bleibt die alte Konfiguration
+  // aktiv (update_error meldet den Grund). Während des Updates sind
+  // Start/Stop/Delete/Reset und ein weiteres Update mit
+  // FailedPrecondition abgelehnt; der Stand ist über
+  // ProjectionInfo.update_in_progress/update_error sichtbar.
   rpc UpdateProjection(UpdateProjectionRequest) returns (ProjectionInfo);
   // Entfernt Konfiguration UND Read-Model-Staat (State, Index, Checkpoint
   // samt WASM-Modul-Datei); nur wenn inaktiv. Idempotent: unbekannter
@@ -171,6 +179,36 @@ service ReplayDB {
   // Verzeichnis (sonst FailedPrecondition + backup_error). Ein laufender
   // Restore blockiert neue Backup-Sessions. Rolle: admin (M4.4).
   rpc Restore(stream RestoreMessage) returns (RestoreResponse);
+
+  // ---- Vault: Secrets (Konzept docs/konzept-secrets.md) ----
+  // Personenbezogene Daten liegen NIEMALS im Eventstream, sondern
+  // verschlüsselt im Vault der Engine (data/vault/). Events tragen nur
+  // Referenzen in den Metadaten (Präfix `x-replaydb-secret:<feld>`,
+  // 24B-Wert: secret_id 16B + version u64 LE — Codec in replaydb-common
+  // `secret`). Auflösung nur explizit über GetSecret, niemals transparent
+  // im Stream. Rolle: writer (Put/Get), admin (Erase*).
+
+  // Legt ein Secret an (secret_id leer → neue UUID, version = 1) oder
+  // aktualisiert es (gesetzte secret_id → version + 1, subject muss
+  // übereinstimmen). Antwort: vergebene (secret_id, version) für die
+  // Referenz im folgenden Append (Put-vor-Append, Konzept Abschnitt 5A).
+  rpc PutSecret(PutSecretRequest) returns (PutSecretResponse);
+
+  // Löst eine Referenz auf: Klartext nur gegen Authz + Audit-Log.
+  // Unbekannt → NotFound; gelöscht → FailedPrecondition + secret_error
+  // ("erased"). Rolle: writer.
+  rpc GetSecret(GetSecretRequest) returns (GetSecretResponse);
+
+  // Löscht eine einzelne Secret-Version (Tombstone im Vault-Log);
+  // Auflösung liefert danach "erased". Der verschlüsselte Wert bleibt
+  // physisch liegen (nur Subject-Erase zerstört den Schlüssel).
+  // Rolle: admin.
+  rpc EraseSecret(EraseSecretRequest) returns (EraseSecretResponse);
+
+  // Crypto-Shredding (DSGVO Art. 17): zerstört den Subject-Schlüssel —
+  // ALLE Secrets des Subjects werden unlesbar, auch in alten Backups.
+  // Antwort: Anzahl betroffener Secret-Versionen. Rolle: admin.
+  rpc EraseSubject(EraseSubjectRequest) returns (EraseSubjectResponse);
 }
 
 // Neues, noch nicht aufgezeichnetes Event (Client → Server).
@@ -621,6 +659,18 @@ message BackupErrorDetail {
   string reason = 1;
 }
 
+// Rich-Error-Detail zu Vault/Secret-Fehlern (Konzept
+// docs/konzept-secrets.md): gelöschtes Secret ("erased"), Vault nicht
+// konfiguriert ("vault_not_configured"), Referenz auf unbekanntes Secret
+// beim Append ("unknown_secret"). Typisch FailedPrecondition bzw.
+// InvalidArgument; befüllt server-seitig über
+// error_details::status_with_detail.
+message SecretErrorDetail {
+  // Maschinenlesbarer Grund: "erased", "vault_not_configured",
+  // "unknown_secret", "subject_mismatch".
+  string reason = 1;
+}
+
 // Maschinell auswertbares Rich-Error-Detail. Wird prost-encodiert als ERSTE
 // Detail-Bytes in tonic::Status.details() gelegt — bewusst KEIN
 // google.rpc.Any; Begründung und Kodierung:
@@ -632,9 +682,63 @@ message ErrorDetail {
     ProjectionStatusDetail projection_status = 4;
     AuthErrorDetail auth_error = 5;
     BackupErrorDetail backup_error = 6;
+    SecretErrorDetail secret_error = 7;
   }
   reserved 2;
   reserved "position_expired";
+}
+
+// ---- Vault: Secrets (Konzept docs/konzept-secrets.md) ----
+
+message PutSecretRequest {
+  // Fachlicher Owner des Secrets (z. B. Personen-Kennung "user-123").
+  // Bestimmt den Verschlüsselungsschlüssel (DEK pro Subject) und damit
+  // die Lösch-Granularität des EraseSubject (Crypto-Shredding).
+  string subject = 1;
+  // Klartext-Wert (wird serverseitig verschlüsselt abgelegt).
+  bytes value = 2;
+  // Leer = neues Secret (Server vergibt UUID, version = 1); gesetzt =
+  // Update bestehender Secret (version + 1, subject muss stimmen).
+  bytes secret_id = 3;
+}
+
+message PutSecretResponse {
+  // Vergebene Secret-ID (16B UUID) für die Event-Referenz.
+  bytes secret_id = 1;
+  // Vergebene Version (1 beim Anlegen, +1 je Update).
+  uint64 version = 2;
+}
+
+message GetSecretRequest {
+  bytes secret_id = 1;
+  uint64 version = 2;
+}
+
+message GetSecretResponse {
+  // Entschlüsselter Klartext.
+  bytes value = 1;
+  // Fachlicher Owner des Secrets.
+  string subject = 2;
+}
+
+message EraseSecretRequest {
+  bytes secret_id = 1;
+  uint64 version = 2;
+}
+
+message EraseSecretResponse {
+  // true = Version existierte und ist jetzt gelöscht; false = unbekannt.
+  bool erased = 1;
+}
+
+message EraseSubjectRequest {
+  // Subject dessen Schlüssel zerstört wird (Crypto-Shredding).
+  string subject = 1;
+}
+
+message EraseSubjectResponse {
+  // Anzahl der Secret-Versionen des Subjects, die damit unlesbar werden.
+  uint64 erased_secrets = 1;
 }
 
 message GetStreamInfoRequest {
@@ -962,6 +1066,14 @@ message ProjectionInfo {
   // Startposition beim Anlegen (informativ; die laufende Position ist
   // checkpoint, Änderungen laufen über ResetProjection).
   uint64 start_seq = 11;
+  // Blue/Green (M3.7): läuft gerade ein Hintergrund-Update (Rebuild der
+  // neuen Konfiguration im Schatten-Namensraum)? Der Switch geschieht
+  // automatisch, sobald der Schatten am Log-Head ist.
+  bool update_in_progress = 12;
+  // Blue/Green (M3.7): Fehlertext des zuletzt ABGEBROCHENEN
+  // Hintergrund-Updates (Schatten gescheitert — die alte Konfiguration
+  // bleibt aktiv). Leer, wenn kein Update abgebrochen wurde.
+  string update_error = 13;
 }
 
 // ---- Query-API & append-then-wait (M3, T7.8/T7.10/T7.11) ----
@@ -972,6 +1084,15 @@ message GetModelRequest {
   string projection = 1;
   // State-Key.
   string key = 2;
+  // Read-your-writes (M3.6.7): vor dem Lesen wartet der Server IN-PROCESS
+  // (Watch-Kanal der Projektions-Runtime, kein zusätzlicher Roundtrip),
+  // bis die Projektion diese global_seq BETRACHTET hat (processed >= min_seq,
+  // inklusive gefilterter Events — wie WaitForProjection). 0 = kein Warten
+  // (Default, abwärtskompatibel). Timeout = Server-Default
+  // (ServerConfig.projection_wait_timeout_ms); Ablauf → DeadlineExceeded,
+  // inaktive Projektion → FailedPrecondition, jeweils mit
+  // projection_status-Rich-Detail.
+  uint64 min_seq = 3;
 }
 
 message GetModelResponse {
@@ -993,6 +1114,11 @@ message ScanModelsRequest {
   // Max. Anzahl gelieferter Einträge; 0 = Server-Default (1000,
   // ServerConfig, M3.6.5).
   uint32 limit = 3;
+  // Read-your-writes (M3.6.7): wie GetModelRequest.min_seq — der Server
+  // wartet vor dem Scan in-process auf processed >= min_seq. 0 = kein
+  // Warten (Default). Gilt nur für DIESE Seite; Paging-Folgeanfragen
+  // setzen 0 (die Daten sind nach der ersten Seite ohnehin sichtbar).
+  uint64 min_seq = 4;
 }
 
 // Eintrag des Read Models — Strom-Element von ScanModels und IndexQuery.
@@ -1020,6 +1146,11 @@ message IndexQueryRequest {
   // Max. Anzahl gelieferter Einträge; 0 = Server-Default (1000,
   // ServerConfig).
   uint32 limit = 5;
+  // Read-your-writes (M3.6.7): wie GetModelRequest.min_seq — der Server
+  // wartet vor der Index-Auflösung in-process auf processed >= min_seq.
+  // 0 = kein Warten (Default). Gilt nur für DIESE Seite (Paging-Folgen
+  // setzen 0).
+  uint64 min_seq = 6;
 }
 
 // Blockierendes Warten auf den RAM-Checkpoint einer Projektion
